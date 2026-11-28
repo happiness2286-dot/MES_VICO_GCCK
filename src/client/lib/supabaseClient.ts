@@ -168,14 +168,34 @@ function convertGasRecentLogs(gasLogs: any[]): ProductionLogDto[] {
     const extractedPhotoUrl = mImg
       ? mImg[1].trim()
       : String(r.photoUrl || '').trim();
+    const mSp = rawNote.match(/\[SP:\s*([^\]]+)\]/i);
+    const taggedProductName = mSp ? mSp[1].trim() : '';
+    const mKh = rawNote.match(/\[KH:\s*([^\]]+)\]/i);
+    const taggedCustomer = mKh ? mKh[1].trim() : '';
+    const mNc = rawNote.match(/\[NC:\s*([^\]]+)\]/i);
+    let taggedNcId = '';
+    let taggedOpName = '';
+    if (mNc) {
+      const ncParts = mNc[1].split('|');
+      taggedNcId = (ncParts[0] || '').trim();
+      taggedOpName = (ncParts[1] || '').trim();
+    }
+    const mSl = rawNote.match(/\[SL:\s*([0-9.]+)\]/i);
+    const effectiveOkQty = mSl && !Number.isNaN(Number(mSl[1])) ? Number(mSl[1]) : okQty;
+    const effectiveNcId = taggedNcId || ncId;
+
     const cleanNote = rawNote
       .replace(/\[PO:[^\]]*\]/gi, '')
       .replace(/\[Ca:[^\]]*\]/gi, '')
       .replace(/\[Rework:[^\]]*\]/gi, '')
       .replace(/\[Ảnh:[^\]]*\]/gi, '')
+      .replace(/\[SP:[^\]]*\]/gi, '')
+      .replace(/\[NC:[^\]]*\]/gi, '')
+      .replace(/\[KH:[^\]]*\]/gi, '')
+      .replace(/\[SL:[^\]]*\]/gi, '')
       .trim();
 
-    const op = opsMap.get(ncId.toUpperCase());
+    const op = opsMap.get(effectiveNcId.toUpperCase()) || opsMap.get(ncId.toUpperCase());
     const normWName = normalizeLookupName(wName);
     const worker =
       workersMap.byId.get(wId.toUpperCase()) ||
@@ -215,7 +235,7 @@ function convertGasRecentLogs(gasLogs: any[]): ProductionLogDto[] {
         stdSeconds,
         stdEdgesPerPcs: Number(op?.stdEdgesPerPcs || 0),
         costPerEdge: Number(op?.costPerEdge || 0),
-        okQty,
+        okQty: effectiveOkQty,
         reworkQty,
         scrapQty,
         defectType: scrapQty > 0 ? 'Lỗi gia công' : '',
@@ -246,15 +266,15 @@ function convertGasRecentLogs(gasLogs: any[]): ProductionLogDto[] {
       machineMode,
       poId,
       spId: op?.spId || null,
-      customer: String(r.customer || op?.customer || 'Vico - Nội bộ / Khách lẻ'),
-      productName: String(r.productName || op?.productName || ''),
-      ncId,
-      opName: String(r.opName || op?.opName || ''),
+      customer: taggedCustomer || String(r.customer || op?.customer || 'Vico - Nội bộ / Khách lẻ'),
+      productName: taggedProductName || String(r.productName || op?.productName || ''),
+      ncId: effectiveNcId,
+      opName: taggedOpName || String(r.opName || op?.opName || ''),
       stage: String(r.stage || op?.stage || 'End'),
       stepOrder: Number(op?.stepOrder || 1),
       isFinalOp: Number(op?.isFinalOp ?? 1),
       stdSeconds,
-      okQty,
+      okQty: effectiveOkQty,
       reworkQty,
       scrapQty,
       defectType: scrapQty > 0 ? 'Lỗi gia công' : '',

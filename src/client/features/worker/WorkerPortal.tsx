@@ -284,6 +284,10 @@ export function WorkerPortal() {
   const lastAutoSelectedWorkerRef = useRef<string>('');
   const appliedPlanRowKeyRef = useRef<string>('');
   const lastActiveWorkerIdRef = useRef<string>('');
+  const hasUserModifiedSelectionRef = useRef<boolean>(false);
+  const hasUserModifiedQtyRef = useRef<boolean>(false);
+  const okQtyRef = useRef<number>(0);
+  okQtyRef.current = okQty;
 
   useEffect(() => {
     let active = true;
@@ -361,12 +365,17 @@ export function WorkerPortal() {
 
   const applyPlanRowSelection = useCallback(
     (planRow: DailyPlanRow, silent = false) => {
+      // NEVER let background silent auto-plan overwrite a product/operation that the worker has manually chosen!
+      if (silent && hasUserModifiedSelectionRef.current) {
+        return;
+      }
+
       // 1. Machine:
       if (planRow.machineName) {
         setMachineName(planRow.machineName);
       }
 
-      // 2. PO:
+      // 2. PO (Only match POs with the exact same product name, otherwise use PO-THEO-KH so a differently named PO never hijacks productName):
       let targetPoId = (planRow as any).poId || '';
       const ordList =
         bootstrap?.ordersList && bootstrap.ordersList.length > 0
@@ -374,13 +383,11 @@ export function WorkerPortal() {
           : FALLBACK_ORDERS;
       if (!targetPoId && planRow.productName) {
         const cleanPName = planRow.productName.trim().toLowerCase();
-        // Priority 1: Open/active orders with remaining quantity to produce (sorted by earliest due date)
+        // Priority 1: Open/active orders with exact product name and remaining quantity
         const openPos = ordList
           .filter(
             (p) =>
-              (p.productName.trim().toLowerCase() === cleanPName ||
-                p.productName.toLowerCase().includes(cleanPName) ||
-                cleanPName.includes(p.productName.toLowerCase())) &&
+              p.productName.trim().toLowerCase() === cleanPName &&
               p.status !== '✅ Đã giao đủ' &&
               (p.remainQty ?? (p.qtyPo - (p.deliveredQty || 0))) > 0
           )
@@ -388,27 +395,20 @@ export function WorkerPortal() {
         if (openPos.length > 0) {
           targetPoId = openPos[0].poId;
         } else {
-          // Priority 2: Any open order for this product (sorted by earliest due date)
+          // Priority 2: Any open order with exact product name
           const anyActive = ordList
             .filter(
               (p) =>
-                (p.productName.trim().toLowerCase() === cleanPName ||
-                  p.productName.toLowerCase().includes(cleanPName) ||
-                  cleanPName.includes(p.productName.toLowerCase())) &&
+                p.productName.trim().toLowerCase() === cleanPName &&
                 p.status !== '✅ Đã giao đủ'
             )
             .sort((a, b) => (a.dueDate || '9999-12-31').localeCompare(b.dueDate || '9999-12-31'));
           if (anyActive.length > 0) {
             targetPoId = anyActive[0].poId;
           } else {
-            // Priority 3: Any matching order
+            // Priority 3: Any matching order with exact product name
             const anyMatch = ordList
-              .filter(
-                (p) =>
-                  p.productName.trim().toLowerCase() === cleanPName ||
-                  p.productName.toLowerCase().includes(cleanPName) ||
-                  cleanPName.includes(p.productName.toLowerCase())
-              )
+              .filter((p) => p.productName.trim().toLowerCase() === cleanPName)
               .sort((a, b) => (b.dueDate || '').localeCompare(a.dueDate || ''))[0];
             if (anyMatch) targetPoId = anyMatch.poId;
           }
@@ -429,12 +429,17 @@ export function WorkerPortal() {
           : FALLBACK_PRODUCTS;
       if (planRow.productName) {
         const cleanPName = planRow.productName.trim().toLowerCase();
-        let matchedProd = prodList.find(
-          (p) =>
-            p.productName.trim().toLowerCase() === cleanPName ||
-            p.productName.toLowerCase().includes(cleanPName) ||
-            cleanPName.includes(p.productName.toLowerCase())
-        );
+        let matchedProd =
+          prodList.find((p) => p.productName.trim().toLowerCase() === cleanPName) ||
+          (planRow.spId ? prodList.find((p) => p.spId === planRow.spId && p.productName.trim().toLowerCase() === cleanPName) : undefined);
+        if (!matchedProd && cleanPName.length >= 6) {
+          matchedProd = prodList.find(
+            (p) =>
+              p.productName.trim().length >= 6 &&
+              (p.productName.toLowerCase().includes(cleanPName) ||
+                cleanPName.includes(p.productName.toLowerCase()))
+          );
+        }
         if (!matchedProd && cleanPName.includes('crmining')) {
           matchedProd = prodList.find((p) => p.productName.toLowerCase().includes('crmining'));
         }
@@ -450,9 +455,18 @@ export function WorkerPortal() {
           : FALLBACK_OPERATIONS;
       let matchedOp: OperationMeta | undefined;
 
-      // 3a. Exact ncId match if specified in plan
+      // 3a. Exact ncId match if specified in plan AND its productName matches planRow.productName
       if (planRow.ncId) {
-        matchedOp = opList.find((o) => o.ncId.toLowerCase() === planRow.ncId!.toLowerCase());
+        const byId = opList.find((o) => o.ncId.toLowerCase() === planRow.ncId!.toLowerCase());
+        if (
+          byId &&
+          (!planRow.productName ||
+            byId.productName.trim().toLowerCase() === planRow.productName.trim().toLowerCase() ||
+            byId.productName.toLowerCase().includes(planRow.productName.trim().toLowerCase()) ||
+            planRow.productName.trim().toLowerCase().includes(byId.productName.toLowerCase()))
+        ) {
+          matchedOp = byId;
+        }
       }
 
       // 3b. Match BOTH productName AND opName (CRITICAL for multiple parts sharing same opName)
@@ -472,10 +486,16 @@ export function WorkerPortal() {
           return prodExact && opMatch;
         });
 
-        // 2nd: Fuzzy product name + op
+        // 2nd: Exact product name (any op for this exact product)
         if (!matchedOp) {
+          matchedOp = opList.find((o) => (o.productName || '').trim().toLowerCase() === cleanPlanProd);
+        }
+
+        // 3rd: Safe fuzzy product name (only when both strings are >= 6 chars) + op
+        if (!matchedOp && cleanPlanProd.length >= 6) {
           matchedOp = opList.find((o) => {
             const oProd = (o.productName || '').trim().toLowerCase();
+            if (oProd.length < 6) return false;
             const oOp = (o.opName || '').trim().toLowerCase();
             const prodFuzzy =
               oProd.includes(cleanPlanProd) ||
@@ -486,31 +506,9 @@ export function WorkerPortal() {
             return prodFuzzy && opMatch;
           });
         }
-
-        // 3rd: Any op for this product
-        if (!matchedOp) {
-          matchedOp = opList.find((o) => {
-            const oProd = (o.productName || '').trim().toLowerCase();
-            return (
-              oProd === cleanPlanProd ||
-              oProd.includes(cleanPlanProd) ||
-              cleanPlanProd.includes(oProd) ||
-              (cleanPlanProd.includes('crmining') && oProd.includes('crmining'))
-            );
-          });
-        }
       }
 
-      // 3c. Fallback to opName only
-      if (!matchedOp && planRow.opName) {
-        const cleanPlanOp = planRow.opName.trim().toLowerCase();
-        matchedOp = opList.find((o) => {
-          const oOp = (o.opName || '').trim().toLowerCase();
-          return oOp === cleanPlanOp || oOp.includes(cleanPlanOp) || cleanPlanOp.includes(oOp);
-        });
-      }
-
-      // 3d. Ad-hoc/custom tasks (e.g. Sửa khuôn CRMINING, hàng nội bộ lẻ): Ensure on-the-fly Op & Product exist
+      // 3c. Ad-hoc/custom tasks: Ensure on-the-fly Op & Product exist (NEVER match an unrelated product by opName alone!)
       if (!matchedOp && (planRow.productName || planRow.opName)) {
         const cust = planRow.customer || 'Vico - Nội bộ / Khách lẻ';
         const pName = planRow.productName || 'Sản phẩm cơ khí';
@@ -532,7 +530,7 @@ export function WorkerPortal() {
         setToolEdgesState(
           syncAutoToolEdges(
             { edgesUsed: 0, isEdgesDirty: false },
-            planRow.plannedQty > 0 ? planRow.plannedQty : 1,
+            okQtyRef.current > 0 ? okQtyRef.current : 1,
             matchedOp.stdEdgesPerPcs,
             true
           )
@@ -540,10 +538,11 @@ export function WorkerPortal() {
 
         setBootstrap((prev) => {
           if (!prev) return prev;
-          const ops = prev.operations.some((o) => o.ncId === matchedOp!.ncId)
-            ? prev.operations
-            : [matchedOp!, ...prev.operations];
-          const prods = prev.products.some((p) => p.spId === matchedOp!.spId)
+          const hasOp = prev.operations.some((o) => o.ncId === matchedOp!.ncId);
+          const hasProd = prev.products.some((p) => p.spId === matchedOp!.spId);
+          if (hasOp && hasProd) return prev;
+          const ops = hasOp ? prev.operations : [matchedOp!, ...prev.operations];
+          const prods = hasProd
             ? prev.products
             : [ensureProductExists(matchedOp!.customer, matchedOp!.productName, matchedOp!.spId), ...prev.products];
           return {
@@ -566,15 +565,17 @@ export function WorkerPortal() {
       }
 
       // 5. Quantity:
-      if (planRow.plannedQty > 0) {
-        setOkQty(planRow.plannedQty);
-      }
+      // NEVER overwrite okQty if the worker has already typed a quantity, and NEVER auto-fill plannedQty on silent background load!
       const pIdx = myPlanRows.findIndex(
         (r) =>
           r === planRow ||
           (r.machineName === planRow.machineName && r.productName === planRow.productName)
       );
+      const effectiveIdx = pIdx >= 0 ? pIdx : 0;
       if (pIdx >= 0) setCurrentSelectedPlanIndex(pIdx);
+      if (user?.workerId) {
+        appliedPlanRowKeyRef.current = `${user.workerId}_${workDate}_${planRow.machineName}_${planRow.productName || planRow.opName}_${effectiveIdx}`;
+      }
 
       if (!silent) {
         toast.success(
@@ -582,7 +583,7 @@ export function WorkerPortal() {
         );
       }
     },
-    [bootstrap?.operations, bootstrap?.ordersList, bootstrap?.products, myPlanRows, toast]
+    [bootstrap?.operations, bootstrap?.ordersList, bootstrap?.products, myPlanRows, toast, user?.workerId, workDate]
   );
 
   // Auto-fill from plan whenever worker logs in or date changes
@@ -590,12 +591,14 @@ export function WorkerPortal() {
     if (user?.workerId && user.workerId !== lastActiveWorkerIdRef.current) {
       lastActiveWorkerIdRef.current = user.workerId;
       appliedPlanRowKeyRef.current = '';
+      hasUserModifiedSelectionRef.current = false;
+      hasUserModifiedQtyRef.current = false;
     }
   }, [user?.workerId]);
 
   useEffect(() => {
-    // If worker is working on a mobilized task (quét mã vạch / ngoài kế hoạch), do not auto-overwrite!
-    if (currentSelectedPlanIndex === -1) {
+    // If worker has manually selected a product/operation or is on an off-plan task, NEVER auto-overwrite!
+    if (currentSelectedPlanIndex === -1 || hasUserModifiedSelectionRef.current) {
       return;
     }
     if (myPlanRows.length > 0 && user?.workerId) {
@@ -731,8 +734,8 @@ export function WorkerPortal() {
         setBootstrap(data);
         setTodayOverrideIncome(null);
 
-        // ONLY initialize form selections on the very first fresh load, NEVER during background polling (silent)
-        if (!silent && !initializedSelectionRef.current && data.operations.length > 0) {
+        // ONLY initialize form selections on the very first fresh load, NEVER during background polling (silent) or after user already interacted
+        if (!silent && !initializedSelectionRef.current && !hasUserModifiedSelectionRef.current && data.operations.length > 0) {
           initializedSelectionRef.current = true;
           setWorkDate(getShiftProductionWorkDate(new Date()));
 
@@ -902,9 +905,43 @@ export function WorkerPortal() {
   );
 
   const selectedProduct = useMemo(() => {
-    const sp = selectedOp?.spId || selectedPo?.spId || selectedSpId;
+    if (selectedSpId) {
+      const direct = productsList.find((p) => p.spId === selectedSpId);
+      if (direct) return direct;
+    }
+    const sp = selectedOp?.spId || selectedPo?.spId;
     return productsList.find((p) => p.spId === sp) ?? null;
-  }, [productsList, selectedOp?.spId, selectedPo?.spId, selectedSpId]);
+  }, [productsList, selectedSpId, selectedOp?.spId, selectedPo?.spId]);
+
+  const activeProductName = useMemo(() => {
+    if (
+      selectedProduct?.productName &&
+      (!selectedOp || !selectedOp.spId || selectedOp.spId === selectedProduct.spId)
+    ) {
+      return selectedProduct.productName;
+    }
+    return (
+      selectedOp?.productName ||
+      selectedProduct?.productName ||
+      selectedPo?.productName ||
+      ''
+    );
+  }, [selectedProduct, selectedOp, selectedPo]);
+
+  const activeCustomerName = useMemo(() => {
+    if (
+      selectedProduct?.customer &&
+      (!selectedOp || !selectedOp.spId || selectedOp.spId === selectedProduct.spId)
+    ) {
+      return selectedProduct.customer;
+    }
+    return (
+      selectedOp?.customer ||
+      selectedProduct?.customer ||
+      selectedPo?.customer ||
+      'Vico - Nội bộ / Khách lẻ'
+    );
+  }, [selectedProduct, selectedOp, selectedPo]);
 
   const selectedMachine = useMemo(
     () =>
@@ -967,19 +1004,20 @@ export function WorkerPortal() {
   const applyOperationSelection = useCallback(
     (op: OperationMeta, nextPoId?: string) => {
       setSelectedNcId(op.ncId);
-      setSelectedSpId(op.spId);
+      if (op.spId) setSelectedSpId(op.spId);
       if (nextPoId !== undefined) {
         setSelectedPoId(nextPoId);
         const poObj = ordersList.find((p) => p.poId === nextPoId);
         if (poObj?.materialLot) setMaterialLot(poObj.materialLot);
       } else {
         const cleanOpProd = (op.productName || '').trim().toLowerCase();
+        // Only match a PO if its productName matches the selected operation's productName
         const matchingPo =
           ordersList
             .filter(
               (p) =>
-                (p.spId === op.spId ||
-                  (cleanOpProd && p.productName?.trim().toLowerCase() === cleanOpProd)) &&
+                cleanOpProd &&
+                p.productName?.trim().toLowerCase() === cleanOpProd &&
                 p.status !== '✅ Đã giao đủ' &&
                 p.remainQty > 0
             )
@@ -987,20 +1025,18 @@ export function WorkerPortal() {
           ordersList
             .filter(
               (p) =>
-                (p.spId === op.spId ||
-                  (cleanOpProd && p.productName?.trim().toLowerCase() === cleanOpProd)) &&
+                cleanOpProd &&
+                p.productName?.trim().toLowerCase() === cleanOpProd &&
                 p.status !== '✅ Đã giao đủ'
             )
             .sort((a, b) => (a.dueDate || '9999-12-31').localeCompare(b.dueDate || '9999-12-31'))[0] ||
           ordersList.find(
-            (p) =>
-              p.spId === op.spId ||
-              (cleanOpProd && p.productName?.trim().toLowerCase() === cleanOpProd)
+            (p) => cleanOpProd && p.productName?.trim().toLowerCase() === cleanOpProd
           );
         if (matchingPo) {
           setSelectedPoId(matchingPo.poId);
           if (matchingPo.materialLot) setMaterialLot(matchingPo.materialLot);
-        } else if (!selectedPoId || selectedPoId === 'PO-THEO-KH') {
+        } else {
           setSelectedPoId('PO-THEO-KH');
         }
       }
@@ -1013,16 +1049,18 @@ export function WorkerPortal() {
       }
       if (op.toolCode) setToolCode(op.toolCode);
       setToolEdgesState(
-        syncAutoToolEdges({ edgesUsed: 0, isEdgesDirty: false }, okQty, op.stdEdgesPerPcs, true)
+        syncAutoToolEdges({ edgesUsed: 0, isEdgesDirty: false }, okQtyRef.current, op.stdEdgesPerPcs, true)
       );
       setIsDamageDirty(false);
       setPendingRecordUid(generateIdempotentRecordUid(op.ncId));
     },
-    [ordersList, selectedPo, okQty]
+    [ordersList, selectedProduct?.productName, selectedPo?.productName]
   );
 
   const handleSelectPo = useCallback(
     (poId: string) => {
+      hasUserModifiedSelectionRef.current = true;
+      setCurrentSelectedPlanIndex(-1);
       setSelectedPoId(poId);
       if (poId === 'PO-THEO-KH') return;
       const po = ordersList.find((p) => p.poId === poId);
@@ -1032,20 +1070,39 @@ export function WorkerPortal() {
       if (prefMachines.length > 0) {
         setMachineName((cur) => (cur ? cur : prefMachines[0]));
       }
-      const poOps = po.spId
-        ? operationsList
-          .filter((o) => o.spId === po.spId)
-          .sort((a, b) => a.stepOrder - b.stepOrder)
-        : operationsList.filter((o) => o.productName === po.productName);
-      if (poOps[0]) {
-        applyOperationSelection(poOps[0], po.poId);
+      const cleanPoProd = (po.productName || '').trim().toLowerCase();
+      const poOps =
+        operationsList
+          .filter((o) => cleanPoProd && o.productName?.trim().toLowerCase() === cleanPoProd)
+          .sort((a, b) => a.stepOrder - b.stepOrder);
+      const fallbackSpOps =
+        poOps.length > 0
+          ? poOps
+          : po.spId
+          ? operationsList
+              .filter((o) => o.spId === po.spId)
+              .sort((a, b) => a.stepOrder - b.stepOrder)
+          : [];
+      if (fallbackSpOps[0]) {
+        applyOperationSelection(fallbackSpOps[0], po.poId);
+      } else if (po.productName) {
+        const ensuredOp = ensureOperationExists(
+          po.customer || 'Vico - Nội bộ / Khách lẻ',
+          po.productName,
+          'G/c hoàn thiện',
+          machineName,
+          po.spId
+        );
+        applyOperationSelection(ensuredOp, po.poId);
       }
     },
-    [ordersList, operationsList, applyOperationSelection]
+    [ordersList, operationsList, applyOperationSelection, machineName]
   );
 
   const handleQuickCustomerSelect = useCallback(
     (customer: string) => {
+      hasUserModifiedSelectionRef.current = true;
+      setCurrentSelectedPlanIndex(-1);
       setSelectedCustomerFilter(customer);
 
       const customerProducts = productsList.filter(
@@ -1057,14 +1114,38 @@ export function WorkerPortal() {
         setSelectedSpId(firstProd.spId);
 
         const cleanFProd = (firstProd.productName || '').trim().toLowerCase();
-        const matchingPo = ordersList.find((p) => (p.spId === firstProd.spId || (cleanFProd && p.productName.trim().toLowerCase() === cleanFProd)) && p.status !== '✅ Đã giao đủ' && p.remainQty > 0)
-          || ordersList.find((p) => (p.spId === firstProd.spId || (cleanFProd && p.productName.trim().toLowerCase() === cleanFProd)) && p.status !== '✅ Đã giao đủ')
-          || ordersList.find((p) => p.spId === firstProd.spId || (cleanFProd && p.productName.trim().toLowerCase() === cleanFProd));
+        const matchingPo =
+          ordersList.find(
+            (p) =>
+              cleanFProd &&
+              p.productName.trim().toLowerCase() === cleanFProd &&
+              p.status !== '✅ Đã giao đủ' &&
+              p.remainQty > 0
+          ) ||
+          ordersList.find(
+            (p) =>
+              cleanFProd &&
+              p.productName.trim().toLowerCase() === cleanFProd &&
+              p.status !== '✅ Đã giao đủ'
+          ) ||
+          ordersList.find((p) => cleanFProd && p.productName.trim().toLowerCase() === cleanFProd);
         const targetPoId = matchingPo ? matchingPo.poId : 'PO-THEO-KH';
 
-        const firstOp = operationsList
-          .filter((o) => o.spId === firstProd.spId)
-          .sort((a, b) => a.stepOrder - b.stepOrder)[0];
+        const firstOp =
+          operationsList
+            .filter(
+              (o) =>
+                (cleanFProd && o.productName?.trim().toLowerCase() === cleanFProd) ||
+                o.spId === firstProd.spId
+            )
+            .sort((a, b) => a.stepOrder - b.stepOrder)[0] ||
+          ensureOperationExists(
+            firstProd.customer,
+            firstProd.productName,
+            'G/c hoàn thiện',
+            machineName,
+            firstProd.spId
+          );
 
         if (firstOp) {
           applyOperationSelection(firstOp, targetPoId);
@@ -1082,7 +1163,7 @@ export function WorkerPortal() {
         setActivePicker('PRODUCT');
       }
     },
-    [productsList, operationsList, ordersList, applyOperationSelection, toast]
+    [productsList, operationsList, ordersList, applyOperationSelection, toast, machineName]
   );
 
   const handleQrDetected = useCallback(
@@ -1507,31 +1588,36 @@ export function WorkerPortal() {
         activeCategory: selectedCustomerFilter,
         onCategoryChange: (cat: string) => setSelectedCustomerFilter(cat),
         onSelect: (spId: string) => {
+          hasUserModifiedSelectionRef.current = true;
+          setCurrentSelectedPlanIndex(-1);
           setSelectedSpId(spId);
           const prodObj = productsList.find((p) => p.spId === spId);
           const cleanP = (prodObj?.productName || '').trim().toLowerCase();
+          // Strict match: operation must match exact productName or exact spId (NEVER jump to another product via spAliasesMap)
           const firstOp =
             operationsList
-              .filter(
-                (o) =>
-                  (spId && o.spId === spId) ||
-                  (cleanP && o.productName?.trim().toLowerCase() === cleanP)
-              )
+              .filter((o) => cleanP && o.productName?.trim().toLowerCase() === cleanP)
               .sort((a, b) => a.stepOrder - b.stepOrder)[0] ||
-            operationsList.find(
-              (o) =>
-                spId &&
-                spAliasesMap
-                  .get(spId.trim().toUpperCase())
-                  ?.some((al) => o.productName?.trim().toLowerCase().includes(al.toLowerCase()))
-            );
+            operationsList
+              .filter((o) => spId && o.spId === spId)
+              .sort((a, b) => a.stepOrder - b.stepOrder)[0] ||
+            (prodObj
+              ? ensureOperationExists(
+                  prodObj.customer,
+                  prodObj.productName,
+                  'G/c hoàn thiện',
+                  machineName,
+                  prodObj.spId
+                )
+              : undefined);
 
+          // Only match POs with the exact same productName so a differently named PO never overrides the product name
           const matchingPo =
             ordersList
               .filter(
                 (p) =>
-                  (p.spId === spId ||
-                    (cleanP && p.productName.trim().toLowerCase() === cleanP)) &&
+                  cleanP &&
+                  p.productName.trim().toLowerCase() === cleanP &&
                   p.status !== '✅ Đã giao đủ' &&
                   p.remainQty > 0
               )
@@ -1542,22 +1628,22 @@ export function WorkerPortal() {
             ordersList
               .filter(
                 (p) =>
-                  (p.spId === spId ||
-                    (cleanP && p.productName.trim().toLowerCase() === cleanP)) &&
+                  cleanP &&
+                  p.productName.trim().toLowerCase() === cleanP &&
                   p.status !== '✅ Đã giao đủ'
               )
               .sort(
                 (a, b) =>
                   (a.dueDate || '9999-12-31').localeCompare(b.dueDate || '9999-12-31')
               )[0] ||
-            ordersList.find(
-              (p) => p.spId === spId || (cleanP && p.productName.trim().toLowerCase() === cleanP)
-            );
+            ordersList.find((p) => cleanP && p.productName.trim().toLowerCase() === cleanP);
 
           if (firstOp) {
             applyOperationSelection(firstOp, matchingPo ? matchingPo.poId : 'PO-THEO-KH');
-          } else if (matchingPo) {
-            setSelectedPoId(matchingPo.poId);
+            // Guarantee selectedSpId remains the exact product the worker chose
+            setSelectedSpId(spId);
+          } else {
+            setSelectedPoId(matchingPo ? matchingPo.poId : 'PO-THEO-KH');
           }
         },
       };
@@ -1613,6 +1699,8 @@ export function WorkerPortal() {
         activeCategory: selectedCustomerFilter,
         onCategoryChange: (cat: string) => setSelectedCustomerFilter(cat),
         onSelect: (ncId: string) => {
+          hasUserModifiedSelectionRef.current = true;
+          setCurrentSelectedPlanIndex(-1);
           if (ncId === 'NC_STOP') {
             setSelectedNcId('NC_STOP');
             setOkQty(0);
@@ -1837,10 +1925,10 @@ export function WorkerPortal() {
       machineName,
       machineMode,
       poId: selectedPoId || 'PO-THEO-KH',
-      spId: selectedProduct?.spId || selectedPo?.spId || selectedSpId || undefined,
-      customer: selectedProduct?.customer || selectedPo?.customer || selectedOp?.customer || undefined,
-      productName: selectedProduct?.productName || selectedPo?.productName || selectedOp?.productName || undefined,
-      opName: selectedOp?.opName || undefined,
+      spId: selectedProduct?.spId || selectedOp?.spId || selectedPo?.spId || selectedSpId || undefined,
+      customer: activeCustomerName || undefined,
+      productName: activeProductName || undefined,
+      opName: selectedOp?.opName || 'G/c hoàn thiện',
       ncId: effectiveNcId,
       toolCode,
       edgesUsed: toolEdgesState.edgesUsed,
@@ -1896,6 +1984,7 @@ export function WorkerPortal() {
       }
 
       // Reset form turn counters & generate fresh idempotency UID for next submission
+      hasUserModifiedQtyRef.current = false;
       setOkQty(0);
       setReworkQty(0);
       setScrapQty(0);
@@ -2280,8 +2369,8 @@ export function WorkerPortal() {
                         key={plan.id || pIdx}
                         type="button"
                         onClick={() => {
+                          hasUserModifiedSelectionRef.current = false;
                           setCurrentSelectedPlanIndex(pIdx);
-                          appliedPlanRowKeyRef.current = '';
                           applyPlanRowSelection(plan, false);
                         }}
                         className={`flex flex-col text-left p-2.5 rounded-xl border-2 transition-all relative ${isCurrentSelected
@@ -2364,7 +2453,7 @@ export function WorkerPortal() {
                       </div>
                     </div>
                     <div className="mt-1 text-xs font-bold text-white truncate">
-                      [{selectedPoId}] {selectedOp?.ncId || selectedNcId} — {selectedProduct?.productName || selectedOp?.productName || 'Hàng gia công điều động'}
+                      [{selectedPoId}] {selectedOp?.ncId || selectedNcId} — {activeProductName || 'Hàng gia công điều động'}
                     </div>
                     <div className="text-[11px] text-amber-100 flex items-center justify-between mt-1">
                       <span className="truncate mr-2">
@@ -2374,8 +2463,8 @@ export function WorkerPortal() {
                         type="button"
                         onClick={() => {
                           if (myPlanRows.length > 0) {
+                            hasUserModifiedSelectionRef.current = false;
                             setCurrentSelectedPlanIndex(0);
-                            appliedPlanRowKeyRef.current = '';
                             applyPlanRowSelection(myPlanRows[0], false);
                           }
                         }}
@@ -2663,17 +2752,14 @@ export function WorkerPortal() {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold uppercase text-slate-600">
                     <span>Chi tiết bản vẽ / Khách hàng</span>
-                    {(selectedOp?.customer || selectedProduct?.customer) && (
+                    {activeCustomerName && (
                       <Badge variant="info">
-                        {selectedOp?.customer || selectedProduct?.customer}
+                        {activeCustomerName}
                       </Badge>
                     )}
                   </div>
                   <div className="mt-1 break-words text-sm font-extrabold leading-snug text-slate-900">
-                    {selectedOp?.productName ||
-                      selectedProduct?.productName ||
-                      selectedPo?.productName ||
-                      'Chạm để chọn bản vẽ sản phẩm...'}
+                    {activeProductName || 'Chạm để chọn bản vẽ sản phẩm...'}
                   </div>
                 </div>
                 <ChevronRight className="mt-1 h-5 w-5 shrink-0 text-slate-500" />
@@ -2769,8 +2855,8 @@ export function WorkerPortal() {
                       <button
                         type="button"
                         onClick={() => {
-                          appliedPlanRowKeyRef.current = '';
-                          applyPlanRowSelection(primaryPlanRow, false);
+                          setMachineName(primaryPlanRow.machineName);
+                          setMachineMode('FIRST');
                         }}
                         className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${machineName === primaryPlanRow.machineName
                             ? 'bg-emerald-600 text-white shadow-xs'
@@ -2782,8 +2868,8 @@ export function WorkerPortal() {
                       <button
                         type="button"
                         onClick={() => {
-                          appliedPlanRowKeyRef.current = '';
-                          applyPlanRowSelection(secondaryPlanRow, false);
+                          setMachineName(secondaryPlanRow.machineName);
+                          setMachineMode('SECOND');
                         }}
                         className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${machineName === secondaryPlanRow.machineName
                             ? 'bg-violet-600 text-white shadow-xs'
@@ -2991,7 +3077,10 @@ export function WorkerPortal() {
                       <button
                         key={preset.val}
                         type="button"
-                        onClick={() => setOkQty(preset.val)}
+                        onClick={() => {
+                          hasUserModifiedQtyRef.current = true;
+                          setOkQty(preset.val);
+                        }}
                         className={`min-h-[30px] rounded-lg px-2 text-[11px] font-mono-num font-bold transition-all shadow-xs ${okQty === preset.val
                             ? 'bg-emerald-600 text-white ring-2 ring-emerald-400'
                             : 'border border-emerald-300 bg-white text-emerald-800 hover:bg-emerald-100'
@@ -3010,7 +3099,10 @@ export function WorkerPortal() {
                     <button
                       type="button"
                       aria-label="Giảm SL Đạt"
-                      onClick={() => setOkQty((q) => Math.max(0, Number((q <= 1 ? q - 0.25 : q - 1).toFixed(2))))}
+                      onClick={() => {
+                        hasUserModifiedQtyRef.current = true;
+                        setOkQty((q) => Math.max(0, Number((q <= 1 ? q - 0.25 : q - 1).toFixed(2))));
+                      }}
                       className="flex h-[52px] w-[56px] shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-white text-slate-800 shadow-sm transition-all hover:bg-slate-50 active:scale-95"
                     >
                       <Minus className="h-6 w-6" />
@@ -3025,7 +3117,9 @@ export function WorkerPortal() {
                         aria-label="Số lượng Đạt OK"
                         value={okQty === 0 ? '' : okQty}
                         placeholder="0"
+                        onWheel={(e) => (e.currentTarget as HTMLInputElement).blur()}
                         onChange={(e) => {
+                          hasUserModifiedQtyRef.current = true;
                           const raw = e.target.value;
                           if (raw === '') {
                             setOkQty(0);
@@ -3046,7 +3140,10 @@ export function WorkerPortal() {
                     <button
                       type="button"
                       aria-label="Tăng SL Đạt"
-                      onClick={() => setOkQty((q) => Number((q < 1 ? q + 0.25 : q + 1).toFixed(2)))}
+                      onClick={() => {
+                        hasUserModifiedQtyRef.current = true;
+                        setOkQty((q) => Number((q < 1 ? q + 0.25 : q + 1).toFixed(2)));
+                      }}
                       className="flex h-[52px] w-[56px] shrink-0 items-center justify-center rounded-xl border border-emerald-600 bg-emerald-600 text-white shadow-sm transition-all hover:bg-emerald-700 active:scale-95"
                     >
                       <Plus className="h-6 w-6 stroke-[3]" />
@@ -3065,7 +3162,10 @@ export function WorkerPortal() {
                       <button
                         key={item.label}
                         type="button"
-                        onClick={() => setOkQty((q) => Number((q + item.add).toFixed(2)))}
+                        onClick={() => {
+                          hasUserModifiedQtyRef.current = true;
+                          setOkQty((q) => Number((q + item.add).toFixed(2)));
+                        }}
                         className="min-h-[28px] rounded-lg border border-emerald-200 bg-white px-2 font-mono-num text-xs font-bold text-emerald-700 shadow-2xs hover:bg-emerald-100/80 active:scale-95"
                       >
                         {item.label}

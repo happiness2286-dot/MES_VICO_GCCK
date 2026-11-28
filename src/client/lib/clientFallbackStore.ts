@@ -1762,6 +1762,9 @@ export async function submitDirectToGoogleAppsScript(
   const effectiveProd = payload.productName || op?.productName || 'Sản phẩm GCCK';
   const effectiveOpName = payload.opName || op?.opName || payload.ncId || 'Gia công';
   const effectivePoId = payload.poId || 'PO-THEO-KH';
+  const effectiveNcId = payload.ncId || op?.ncId || 'NC001';
+  const rawUserNote = String((payload as any).handoverNote || '').trim();
+  const taggedHandoverNote = `${rawUserNote ? rawUserNote + ' ' : ''}[SP: ${effectiveProd}] [NC: ${effectiveNcId}|${effectiveOpName}] [KH: ${effectiveCust}] [SL: ${Number(payload.okQty || 0)}]`;
 
   const fullPayload: Record<string, any> = {
     workDate: payload.workDate || todayStr,
@@ -1781,7 +1784,7 @@ export async function submitDirectToGoogleAppsScript(
     customer: effectiveCust,
     productName: effectiveProd,
     poId: effectivePoId,
-    ncId: op?.ncId || payload.ncId,
+    ncId: effectiveNcId,
     opName: effectiveOpName,
     stage: op?.stage || 'End',
     stdSeconds: op?.stdSeconds || 1800,
@@ -1798,7 +1801,7 @@ export async function submitDirectToGoogleAppsScript(
     damageValue: Number(payload.damageValue || 0),
     stopMinutes: Number(payload.stopMinutes || 0),
     stopReason: payload.stopReason || 'Không có dừng máy',
-    handoverNote: (payload as any).handoverNote || '',
+    handoverNote: taggedHandoverNote,
     photoBase64: payload.photoBase64 || '',
   };
 
