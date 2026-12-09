@@ -83,6 +83,7 @@ import {
   saveClientStoredLog,
   syncClientStoredLogsWithCloud,
   getAllFallbackLogs,
+  getDeletedLogKeysSet,
   getFallbackBootstrap,
   getFallbackDailyPlan,
   saveFallbackDailyPlan,
@@ -111,6 +112,7 @@ import { DrawingViewerModal } from './DrawingViewerModal';
 import { EditReportModal } from './EditReportModal';
 import { voidLogOnSupabase } from '../../lib/supabaseClient';
 import { voidFallbackLog } from '../../lib/clientFallbackStore';
+import { deduplicateProductionLogs, isLogDeletedInSet } from '../../lib/logDeduplicator';
 import {
   applyManualToolEdges,
   computeStopTimerElapsed,
@@ -626,6 +628,7 @@ export function WorkerPortal() {
     generateIdempotentRecordUid('NC098')
   );
   const [submittingReport, setSubmittingReport] = useState<boolean>(false);
+  const submittingLockRef = useRef<boolean>(false);
   const [ordersFilter, setOrdersFilter] = useState<'ALL' | 'PENDING_FAI' | 'SCHEDULE'>('ALL');
   const [ordersSearch, setOrdersSearch] = useState<string>('');
   const initializedSelectionRef = useRef<boolean>(false);
@@ -681,21 +684,10 @@ export function WorkerPortal() {
 
         const data = await apiClient.get<BootstrapPayload>('/bootstrap');
         const localFallback = getAllFallbackLogs();
-        const combinedMap = new Map<string, ProductionLogDto>();
-        for (const l of [...cloudLogs, ...localFallback, ...(data.recentLogs || [])]) {
-          if (!l || (!l.workerName && !l.workerId) || l.isVoided === 1) continue;
-          const k = String(l.recordUid || l.id);
-          if (!combinedMap.has(k)) combinedMap.set(k, l);
-        }
-        const mergedList = Array.from(combinedMap.values()).sort((a, b) => {
-          const dA = String(a.workDate || '').slice(0, 10);
-          const dB = String(b.workDate || '').slice(0, 10);
-          if (dA !== dB) return dB.localeCompare(dA);
-          const tA = new Date(a.createdAt || a.workDate).getTime() || 0;
-          const tB = new Date(b.createdAt || b.workDate).getTime() || 0;
-          if (tA !== tB) return tB - tA;
-          return (Number(b.id) || 0) - (Number(a.id) || 0);
-        });
+        const mergedList = deduplicateProductionLogs(
+          [...cloudLogs, ...localFallback, ...(data.recentLogs || [])],
+          { deletedKeys: getDeletedLogKeysSet(), includeVoided: false }
+        );
         data.recentLogs = mergedList;
 
         // Recalculate todayAccumulated for active user from mergedList so edits/voids are immediately reflected
@@ -1882,6 +1874,7 @@ export function WorkerPortal() {
   };
 
   const handleSubmitReport = async () => {
+    if (submittingLockRef.current) return;
     if (!user) {
       openPinModal();
       return;
@@ -1899,6 +1892,7 @@ export function WorkerPortal() {
       return;
     }
 
+    submittingLockRef.current = true;
     const effectiveNcId =
       selectedNcId === 'NC_STOP' || (!selectedOp && finalStopMinutes > 0)
         ? 'NC_STOP'
@@ -1906,10 +1900,9 @@ export function WorkerPortal() {
 
     const effectiveWorkDate = workDate;
     const nowDt = new Date();
-    const [wY, wM, wD] = effectiveWorkDate.slice(0, 10).split('-');
     const hh = String(nowDt.getHours()).padStart(2, '0');
     const mm = String(nowDt.getMinutes()).padStart(2, '0');
-    const timeStr = (wD && wM) ? `${wD}/${wM} ${hh}:${mm}` : `${String(nowDt.getDate()).padStart(2, '0')}/${String(nowDt.getMonth() + 1).padStart(2, '0')} ${hh}:${mm}`;
+    const timeStr = `${String(nowDt.getDate()).padStart(2, '0')}/${String(nowDt.getMonth() + 1).padStart(2, '0')} ${hh}:${mm}`;
 
     const payload: ReportSubmitPayload = {
       recordUid: pendingRecordUid,
@@ -1961,15 +1954,16 @@ export function WorkerPortal() {
         if (result.response.log) {
           saveClientStoredLog(result.response.log);
           const newSubmittedLog = result.response.log;
-          // Optimistically update local state immediately so it shows with 0ms latency in "Lịch Sử Báo Cáo Của Tôi"
+          // Optimistically update local state immediately with Dual-Cloud deduplication
           setBootstrap((prev) => {
             if (!prev) return prev;
-            const filtered = prev.recentLogs.filter(
-              (l) => l.recordUid !== newSubmittedLog.recordUid && String(l.id) !== String(newSubmittedLog.id)
-            );
+            const nextLogs = deduplicateProductionLogs([newSubmittedLog, ...prev.recentLogs], {
+              deletedKeys: getDeletedLogKeysSet(),
+              includeVoided: false,
+            });
             return {
               ...prev,
-              recentLogs: [newSubmittedLog, ...filtered],
+              recentLogs: nextLogs,
               todayAccumulated: {
                 ...(prev.todayAccumulated || {}),
                 [user.workerId]: (Number(prev.todayAccumulated?.[user.workerId] || 0) + Number(newSubmittedLog.income || 0)),
@@ -2008,6 +2002,7 @@ export function WorkerPortal() {
     } catch (err: any) {
       toast.error(err?.message || 'Gửi báo cáo thất bại.');
     } finally {
+      submittingLockRef.current = false;
       setSubmittingReport(false);
     }
   };
@@ -2030,11 +2025,12 @@ export function WorkerPortal() {
       // 1. Delete permanently from Supabase Cloud
       await deleteLogFromSupabase(log.id, log.recordUid);
 
-      // 2. Delete permanently from local storage
-      deleteFallbackLog(log.id);
-      if (log.recordUid) deleteFallbackLog(log.recordUid);
+      // 2. Delete permanently from local storage (including semantic signature so GAS twin cannot resurrect)
+      deleteFallbackLog(log.id, log);
+      if (log.recordUid) deleteFallbackLog(log.recordUid, log);
 
       // 3. Completely remove from local state list
+      const deletedSet = getDeletedLogKeysSet();
       const newIncome = Math.max(0, (todayOverrideIncome ?? myTodayIncome) - Number(log.income || 0));
       setBootstrap((prev) => {
         if (!prev) return prev;
@@ -2042,6 +2038,7 @@ export function WorkerPortal() {
           (l) =>
             String(l.id) !== String(log.id) &&
             (!log.recordUid || l.recordUid !== log.recordUid) &&
+            !isLogDeletedInSet(l, deletedSet) &&
             l.isVoided !== 1
         );
         return {

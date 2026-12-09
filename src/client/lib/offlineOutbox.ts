@@ -139,8 +139,8 @@ export async function submitReportWithOfflineFallback(
       method: 'POST',
       json: finalPayload,
     });
-    // If Supabase Cloud is configured, also push log for remote / GitHub Pages viewers
-    if (response?.log && isSupabaseConnected()) {
+    // If Supabase Cloud is configured and not already synced inside static fallback, push log for remote viewers
+    if (response?.log && !(response as any).supabaseSynced && isSupabaseConnected()) {
       void pushLogToSupabase(response.log).catch((err) =>
         console.warn('Background Supabase sync notice:', err)
       );

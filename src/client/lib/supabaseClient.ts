@@ -2,6 +2,10 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import type { ProductionLogDto, DailyPlanRow } from '@shared/types';
 import { calculateTurnPayroll, DEFAULT_PAYROLL_CONFIG } from '@shared/payrollEngine';
 import { mergePlanWithBaseline, isUnmodifiedBaselinePlan } from './baselinePlan';
+import {
+  deduplicateProductionLogs,
+  sanitizeLogNoteText,
+} from './logDeduplicator';
 import bundledCloudConfig from '../config/cloudConfig.json';
 import seedData from '../../../data/seed_gcck_1233.json';
 
@@ -116,7 +120,6 @@ function convertGasRecentLogs(gasLogs: any[]): ProductionLogDto[] {
   const opsMap = getLocalOperationsLookup();
   const workersMap = getLocalWorkersLookup();
   const deletedKeys = getLocalDeletedLogKeys();
-  const seenSigs = new Set<string>();
   const result: ProductionLogDto[] = [];
 
   for (let i = 0; i < gasLogs.length; i++) {
@@ -128,9 +131,11 @@ function convertGasRecentLogs(gasLogs: any[]): ProductionLogDto[] {
     if (wId === 'TEST' || wName === 'TEST') continue;
 
     const rowNum = Number(r.rowNum || i + 1);
-    const recordUid = `GAS-ROW-${rowNum}`;
+    const rawNote = String(r.note || '');
+    const mUid = rawNote.match(/\[UID:\s*([^\]]+)\]/i);
+    const recordUid = mUid ? mUid[1].trim() : `GAS-ROW-${rowNum}`;
     const numId = 900000 + rowNum;
-    if (deletedKeys.has(recordUid) || deletedKeys.has(String(numId))) continue;
+    if (deletedKeys.has(recordUid) || deletedKeys.has(`GAS-ROW-${rowNum}`) || deletedKeys.has(String(numId))) continue;
 
     const workDate = String(r.workDate || '2026-11-16').slice(0, 10);
     const timeStr = String(r.timeStr || '').trim();
@@ -140,11 +145,6 @@ function convertGasRecentLogs(gasLogs: any[]): ProductionLogDto[] {
     const reworkQty = Number(r.reworkQty || 0);
     const scrapQty = Number(r.scrapQty || 0);
     const stopMinutes = Number(r.stopMinutes || 0);
-
-    // Deduplicate consecutive duplicate rows from double-post
-    const dedupSig = `${workDate}|${(wId || wName).toUpperCase()}|${machineName.toLowerCase()}|${ncId.toUpperCase()}|${okQty}|${reworkQty}|${scrapQty}|${timeStr.slice(0, 10)}`;
-    if (seenSigs.has(dedupSig)) continue;
-    seenSigs.add(dedupSig);
 
     // Parse createdAt from timeStr (e.g. "17/11 06:44")
     let createdAt = `${workDate}T12:00:00+07:00`;
@@ -158,7 +158,6 @@ function convertGasRecentLogs(gasLogs: any[]): ProductionLogDto[] {
       createdAt = `${yr}-${mm}-${dd}T${hh}:${min}:00+07:00`;
     }
 
-    const rawNote = String(r.note || '');
     const mPo = rawNote.match(/\[PO:\s*([^\]]+)\]/i);
     const poId = mPo ? mPo[1].trim() : 'PO-THEO-KH';
     const mCa = rawNote.match(/\[Ca:\s*(\d{2}:\d{2})-(\d{2}:\d{2})\]/i);
@@ -183,17 +182,9 @@ function convertGasRecentLogs(gasLogs: any[]): ProductionLogDto[] {
     const mSl = rawNote.match(/\[SL:\s*([0-9.]+)\]/i);
     const effectiveOkQty = mSl && !Number.isNaN(Number(mSl[1])) ? Number(mSl[1]) : okQty;
     const effectiveNcId = taggedNcId || ncId;
+    const mMode = rawNote.match(/\[Mode:\s*(FIRST|SECOND)\]/i);
 
-    const cleanNote = rawNote
-      .replace(/\[PO:[^\]]*\]/gi, '')
-      .replace(/\[Ca:[^\]]*\]/gi, '')
-      .replace(/\[Rework:[^\]]*\]/gi, '')
-      .replace(/\[Ảnh:[^\]]*\]/gi, '')
-      .replace(/\[SP:[^\]]*\]/gi, '')
-      .replace(/\[NC:[^\]]*\]/gi, '')
-      .replace(/\[KH:[^\]]*\]/gi, '')
-      .replace(/\[SL:[^\]]*\]/gi, '')
-      .trim();
+    const cleanNote = sanitizeLogNoteText(rawNote);
 
     const op = opsMap.get(effectiveNcId.toUpperCase()) || opsMap.get(ncId.toUpperCase());
     const normWName = normalizeLookupName(wName);
@@ -210,9 +201,9 @@ function convertGasRecentLogs(gasLogs: any[]): ProductionLogDto[] {
     const resolvedWorkerName = String(worker?.name || wName || 'Công nhân GCCK');
     const stdSeconds = Number(op?.stdSeconds || 1800);
     const costPerSec = Number(worker?.costPerSec || 13.37);
-    const isSecond = /ghép|\+33%|0\.33|máy phụ|cắt dây/i.test(
-      `${r.kpiStatus || ''} ${machineName}`
-    );
+    const isSecond = mMode
+      ? mMode[1].toUpperCase() === 'SECOND'
+      : /ghép|\+33%|0\.33|máy phụ/i.test(String(r.kpiStatus || ''));
     const machineMode: 'FIRST' | 'SECOND' = isSecond ? 'SECOND' : 'FIRST';
     const shiftType = String(r.shift || r.shiftType || 'Ca 1 (Sáng 06h-14h)');
     const isSunday = new Date(`${workDate}T12:00:00Z`).getUTCDay() === 0;
@@ -303,7 +294,7 @@ function convertGasRecentLogs(gasLogs: any[]): ProductionLogDto[] {
     });
   }
 
-  return result;
+  return deduplicateProductionLogs(result, { deletedKeys, includeVoided: false });
 }
 
 const STORAGE_KEY_URL = 'GCCK_SUPABASE_URL';
@@ -418,6 +409,8 @@ export function isSupabaseConnected(): boolean {
   return Boolean(getSupabase());
 }
 
+const pushedSupabaseRecordUids = new Set<string>();
+
 /**
  * Pushes a newly created production log directly to Supabase cloud table `production_logs`.
  */
@@ -425,9 +418,14 @@ export async function pushLogToSupabase(log: Partial<ProductionLogDto>): Promise
   const sb = getSupabase();
   if (!sb) return false;
 
+  const recUid = String(log.recordUid || `GCCK-${Date.now()}`).trim();
+  if (pushedSupabaseRecordUids.has(recUid)) {
+    return true;
+  }
+
   try {
     const row = {
-      record_uid: log.recordUid || `GCCK-${Date.now()}`,
+      record_uid: recUid,
       time_str: log.timeStr || '',
       work_date: log.workDate || new Date().toISOString().slice(0, 10),
       shift_type: log.shiftType || 'Ca 1 (Sáng 06h-14h)',
@@ -474,9 +472,9 @@ export async function pushLogToSupabase(log: Partial<ProductionLogDto>): Promise
       kpi_status: log.kpiStatus || 'Đạt 100% ĐM',
       // Tuyệt đối không lưu chuỗi ảnh base64 nặng vào Supabase để tránh tràn băng thông Egress (ảnh đã lưu trên Google Drive qua GAS)
       photo_url: log.photoUrl && !String(log.photoUrl).startsWith('data:') ? log.photoUrl : '',
-      handover_note: log.handoverNote || '',
+      handover_note: sanitizeLogNoteText(log.handoverNote),
       material_lot: log.materialLot || '',
-      note: log.note || '',
+      note: sanitizeLogNoteText(log.note),
       is_voided: log.isVoided || 0,
     };
 
@@ -484,8 +482,13 @@ export async function pushLogToSupabase(log: Partial<ProductionLogDto>): Promise
     gasInitDataCache = null;
 
     if (!supabaseQuotaRestricted) {
+      pushedSupabaseRecordUids.add(recUid);
       const { error } = await sb.from('production_logs').insert([row]);
       if (!error) return true;
+      if (String(error?.message || '').includes('duplicate') || String(error?.code || '') === '23505') {
+        return true;
+      }
+      pushedSupabaseRecordUids.delete(recUid);
       if (String(error?.message || '').includes('exceed_egress_quota') || String(error?.message || '').includes('restricted')) {
         supabaseQuotaRestricted = true;
       }
@@ -571,9 +574,9 @@ export async function fetchLogsFromSupabase(forceRefresh = false): Promise<Produ
           kpiPct: Number(r.kpi_pct || 100),
           kpiStatus: r.kpi_status || '',
           photoUrl: '',
-          handoverNote: r.handover_note || '',
+          handoverNote: sanitizeLogNoteText(r.handover_note),
           materialLot: r.material_lot || '',
-          note: r.note || '',
+          note: sanitizeLogNoteText(r.note),
           isVoided: Number(r.is_voided || 0),
         }));
       }
@@ -609,27 +612,10 @@ export async function fetchLogsFromSupabase(forceRefresh = false): Promise<Produ
   if (sbLogs.length === 0 && gasLogs.length === 0) return null;
 
   const deletedKeys = getLocalDeletedLogKeys();
-  const mergedMap = new Map<string, ProductionLogDto>();
-  const sigSet = new Set<string>();
-
-  for (const l of [...gasLogs, ...sbLogs]) {
-    if (!l || l.isVoided === 1) continue;
-    const key = String(l.recordUid || l.id);
-    if (deletedKeys.has(key) || deletedKeys.has(String(l.id))) continue;
-    const sig = `${l.workDate}|${(l.workerId || l.workerName || '').toUpperCase()}|${(l.machineName || '').toLowerCase()}|${(l.ncId || l.opName || '').toUpperCase()}|${l.okQty}|${l.reworkQty}|${l.scrapQty}|${String(l.timeStr || '').trim().slice(0, 10)}`;
-    if (sigSet.has(sig)) continue;
-    sigSet.add(sig);
-    mergedMap.set(key, l);
-  }
-
-  return Array.from(mergedMap.values()).sort((a, b) => {
-    const dA = String(a.workDate || '').slice(0, 10);
-    const dB = String(b.workDate || '').slice(0, 10);
-    if (dA !== dB) return dB.localeCompare(dA);
-    const tA = new Date(a.createdAt || a.workDate).getTime() || 0;
-    const tB = new Date(b.createdAt || b.workDate).getTime() || 0;
-    if (tA !== tB) return tB - tA;
-    return (Number(b.id) || 0) - (Number(a.id) || 0);
+  // Prioritize authoritative Supabase logs (sbLogs) before synthesized Google Sheet logs (gasLogs)
+  return deduplicateProductionLogs([...sbLogs, ...gasLogs], {
+    deletedKeys,
+    includeVoided: false,
   });
 }
 

@@ -1,5 +1,6 @@
 import type { ProductionLogDto, QcInspectionDto } from '@shared/types';
 import { normalizePoKey } from '@shared/vnSearch';
+import { deduplicateProductionLogs } from './logDeduplicator';
 
 /**
  * Automatically synthesizes official 3-Tier QC Inspection records (IPQC / OQC)
@@ -80,8 +81,9 @@ export function buildConsolidatedQcList(
     map.set(key, q);
   }
 
-  // 2. Synthesize from production logs (thợ nộp nhật ký ca)
-  productionLogs.forEach((l, idx) => {
+  // 2. Synthesize from deduplicated production logs (thợ nộp nhật ký ca)
+  const uniqueLogs = deduplicateProductionLogs(productionLogs || [], { includeVoided: false });
+  uniqueLogs.forEach((l, idx) => {
     if (l.isVoided) return;
     const key = `log-${l.recordUid || l.id || idx}`;
     if (!map.has(key)) {

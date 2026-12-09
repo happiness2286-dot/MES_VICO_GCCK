@@ -701,6 +701,7 @@ export interface ReportSubmitPayload {
 export interface ReportSubmitResponse {
   success: boolean;
   deduplicated: boolean;
+  supabaseSynced?: boolean;
   message: string;
   warnings: string[];
   log: ProductionLogDto;

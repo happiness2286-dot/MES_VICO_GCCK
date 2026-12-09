@@ -25,7 +25,8 @@ import {
   fileToUint8Array,
   type MasterPurchaseOrderImportRow,
 } from '@client/lib/excelService';
-import { getFallbackHandovers, getAllFallbackLogs } from '@client/lib/clientFallbackStore';
+import { getFallbackHandovers, getAllFallbackLogs, getDeletedLogKeysSet } from '@client/lib/clientFallbackStore';
+import { deduplicateProductionLogs } from '@client/lib/logDeduplicator';
 import { fetchLogsFromSupabase, subscribeSupabaseLogChanges } from '@client/lib/supabaseClient';
 import { formatDateVn, formatNumber } from '@client/lib/formatters';
 import { navigateTo } from '@client/lib/navigation';
@@ -78,10 +79,10 @@ export function OrdersAndTravelerTab({
   const [productionLogs, setProductionLogs] = useState<ProductionLogDto[]>(() => {
     const local = getAllFallbackLogs();
     const boot = bootstrap.recentLogs || [];
-    const map = new Map<string, ProductionLogDto>();
-    for (const l of boot) map.set(l.recordUid || String(l.id), l);
-    for (const l of local) map.set(l.recordUid || String(l.id), l);
-    return Array.from(map.values());
+    return deduplicateProductionLogs([...boot, ...local], {
+      deletedKeys: getDeletedLogKeysSet(),
+      includeVoided: false,
+    });
   });
 
   useEffect(() => {
@@ -90,12 +91,12 @@ export function OrdersAndTravelerTab({
       try {
         const sbLogs = await fetchLogsFromSupabase();
         if (sbLogs && sbLogs.length > 0 && !unmounted) {
-          setProductionLogs((prev) => {
-            const map = new Map<string, ProductionLogDto>();
-            for (const l of prev) map.set(l.recordUid || String(l.id), l);
-            for (const l of sbLogs) map.set(l.recordUid || String(l.id), l);
-            return Array.from(map.values());
-          });
+          setProductionLogs((prev) =>
+            deduplicateProductionLogs([...sbLogs, ...prev], {
+              deletedKeys: getDeletedLogKeysSet(),
+              includeVoided: false,
+            })
+          );
         }
       } catch {}
     };
@@ -107,7 +108,12 @@ export function OrdersAndTravelerTab({
 
     const onSubmitted = (e: any) => {
       if (e?.detail) {
-        setProductionLogs((prev) => [e.detail, ...prev]);
+        setProductionLogs((prev) =>
+          deduplicateProductionLogs([e.detail, ...prev], {
+            deletedKeys: getDeletedLogKeysSet(),
+            includeVoided: false,
+          })
+        );
       }
     };
     window.addEventListener('gcck:report-submitted', onSubmitted);

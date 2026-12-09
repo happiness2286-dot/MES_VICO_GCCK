@@ -32,7 +32,8 @@ import type {
 import { matchesSearch, normalizeVn } from '@shared/vnSearch';
 import { toRenderableDriveImageUrl, toViewableDriveUrl } from '@shared/driveHelper';
 import { apiClient } from '@client/lib/apiClient';
-import { clearAllClientStoredLogs, deleteFallbackHandover, getAllFallbackLogs, getFallbackBootstrap, getFallbackHandovers, saveFallbackHandover, getFallbackTraceability, saveClientStoredLog, syncClientStoredLogsWithCloud, updateFallbackLog, deleteFallbackLog } from '@client/lib/clientFallbackStore';
+import { clearAllClientStoredLogs, deleteFallbackHandover, getAllFallbackLogs, getDeletedLogKeysSet, getFallbackBootstrap, getFallbackHandovers, saveFallbackHandover, getFallbackTraceability, saveClientStoredLog, syncClientStoredLogsWithCloud, updateFallbackLog, deleteFallbackLog } from '@client/lib/clientFallbackStore';
+import { deduplicateProductionLogs } from '@client/lib/logDeduplicator';
 import { buildConsolidatedQcList } from '@client/lib/qcLogHelper';
 import { downloadDailyLogsExcel } from '@client/lib/excelService';
 import { deleteAllLogsFromSupabase, fetchLogsFromSupabase, subscribeSupabaseLogChanges, updateLogOnSupabase } from '@client/lib/supabaseClient';
@@ -115,7 +116,12 @@ export function LogsQcTraceTab({
   const [subView, setSubView] = useState<SubViewMode>(deepLink?.logsSubView || 'LOGS');
 
   // ==================== SUB-VIEW A: LOGS STATE ====================
-  const [logs, setLogs] = useState<ProductionLogDto[]>(bootstrap.recentLogs || []);
+  const [logs, setLogs] = useState<ProductionLogDto[]>(() =>
+    deduplicateProductionLogs(bootstrap.recentLogs || [], {
+      deletedKeys: getDeletedLogKeysSet(),
+      includeVoided: true,
+    })
+  );
   const [logSearch, setLogSearch] = useState('');
   const [logDateFilter, setLogDateFilter] = useState('');
   const [logShiftFilter, setLogShiftFilter] = useState('ALL');
@@ -220,63 +226,46 @@ export function LogsQcTraceTab({
       // 3. Fallback client stored logs (from offline/phone storage)
       const localFallbackLogs = getAllFallbackLogs();
 
-      // 4. Merge all sources, deduplicating by recordUid or id, newest first (Supabase Cloud is authoritative over stale local storage)
-      const mergedMap = new Map<string, ProductionLogDto>();
-
-      if (bootstrap?.recentLogs) {
-        for (const l of bootstrap.recentLogs) {
-          if (!l || (!l.workerName && !l.workerId)) continue;
-          mergedMap.set(l.recordUid || String(l.id), l);
+      // 4. Merge all sources with Dual-Cloud semantic deduplication (Supabase/Server prioritized over GAS-ROW / local fallback)
+      const finalList = deduplicateProductionLogs(
+        [
+          ...(sbLogs || []),
+          ...serverLogs,
+          ...(bootstrap?.recentLogs || []),
+          ...localFallbackLogs,
+        ],
+        {
+          deletedKeys: getDeletedLogKeysSet(),
+          includeVoided: true,
         }
-      }
+      );
 
-      for (const l of localFallbackLogs) {
-        if (!l || (!l.workerName && !l.workerId)) continue;
-        const key = l.recordUid || String(l.id);
-        mergedMap.set(key, l);
-      }
-
-      for (const l of serverLogs) {
-        if (!l || (!l.workerName && !l.workerId)) continue;
-        mergedMap.set(l.recordUid || String(l.id), l);
-      }
-
-      if (sbLogs && sbLogs.length > 0) {
-        for (const l of sbLogs) {
-          if (!l || (!l.workerName && !l.workerId)) continue;
-          mergedMap.set(l.recordUid || String(l.id), l);
-        }
-      }
-
-      const finalList = Array.from(mergedMap.values()).sort((a, b) => {
-        const tA = new Date(a.createdAt || a.workDate).getTime() || 0;
-        const tB = new Date(b.createdAt || b.workDate).getTime() || 0;
-        return tB - tA;
-      });
-
-      setLogs(finalList.length > 0 ? finalList : (bootstrap.recentLogs || []));
+      setLogs(
+        finalList.length > 0
+          ? finalList
+          : deduplicateProductionLogs(bootstrap.recentLogs || [], {
+              deletedKeys: getDeletedLogKeysSet(),
+              includeVoided: true,
+            })
+      );
     } catch {
-      setLogs(bootstrap.recentLogs || []);
+      setLogs(
+        deduplicateProductionLogs(bootstrap.recentLogs || [], {
+          deletedKeys: getDeletedLogKeysSet(),
+          includeVoided: true,
+        })
+      );
     }
   };
 
   useEffect(() => {
     if (bootstrap?.recentLogs && bootstrap.recentLogs.length > 0) {
-      setLogs((current) => {
-        if (current.length === 0) return bootstrap.recentLogs;
-        const map = new Map<string, ProductionLogDto>();
-        for (const l of current) {
-          map.set(l.recordUid || String(l.id), l);
-        }
-        for (const l of bootstrap.recentLogs) {
-          map.set(l.recordUid || String(l.id), l);
-        }
-        return Array.from(map.values()).sort((a, b) => {
-          const tA = new Date(a.createdAt || a.workDate).getTime() || 0;
-          const tB = new Date(b.createdAt || b.workDate).getTime() || 0;
-          return tB - tA;
-        });
-      });
+      setLogs((current) =>
+        deduplicateProductionLogs([...bootstrap.recentLogs, ...current], {
+          deletedKeys: getDeletedLogKeysSet(),
+          includeVoided: true,
+        })
+      );
     }
   }, [bootstrap?.recentLogs]);
 
@@ -1000,8 +989,8 @@ export function LogsQcTraceTab({
 
       // 3. Update localStorage fallback immediately
       if (editIsVoided) {
-        deleteFallbackLog(editLog.id);
-        if (editLog.recordUid) deleteFallbackLog(editLog.recordUid);
+        deleteFallbackLog(editLog.id, editLog);
+        if (editLog.recordUid) deleteFallbackLog(editLog.recordUid, editLog);
       } else {
         saveClientStoredLog(updatedLog);
         updateFallbackLog(editLog.id, updatedLog);

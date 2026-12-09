@@ -44,6 +44,11 @@ import { calculateTurnPayroll, DEFAULT_PAYROLL_CONFIG } from '@shared/payrollEng
 import { getLogEffectiveWorkDate } from '@shared/shiftDateHelper';
 import { normalizeVn, removeVietnameseTones, normalizePoKey } from '@shared/vnSearch';
 import { buildConsolidatedQcList } from './qcLogHelper';
+import {
+  deduplicateProductionLogs,
+  buildDeletedLogSigToken,
+  sanitizeLogNoteText,
+} from './logDeduplicator';
 import { canonicalizeCustomerName } from '@shared/customerNormalization';
 import seedData from '../../../data/seed_gcck_1233.json';
 import { isSupabaseConnected, pushLogToSupabase, pushDailyPlanToSupabase } from './supabaseClient';
@@ -1082,9 +1087,13 @@ function normalizeStoredLogKpi(l: any): any {
 }
 
 function safeWriteLogsToLocalStorage(logs: any[]): void {
-  const normalized = logs
-    .filter((l) => l && typeof l === 'object' && (Boolean(l.workerName) || Boolean(l.workerId)))
-    .map(normalizeStoredLogKpi);
+  const deletedSet = getDeletedLogKeysSet();
+  const normalized = deduplicateProductionLogs(
+    logs
+      .filter((l) => l && typeof l === 'object' && (Boolean(l.workerName) || Boolean(l.workerId)))
+      .map(normalizeStoredLogKpi),
+    { deletedKeys: deletedSet, includeVoided: false }
+  );
   memoryClientLogs = normalized;
   if (typeof window === 'undefined') return;
 
@@ -1125,10 +1134,13 @@ export function getClientStoredLogs(): any[] {
     const parsed = raw ? JSON.parse(raw) : [];
     if (!Array.isArray(parsed)) return [];
 
-    // Filter out any corrupted orphan entries missing workerName & workerId
-    const validLogs = parsed
-      .filter((l) => l && typeof l === 'object' && (Boolean(l.workerName) || Boolean(l.workerId)))
-      .map(normalizeStoredLogKpi);
+    // Filter out any corrupted orphan entries and deduplicate any stale Dual-Cloud entries immediately
+    const validLogs = deduplicateProductionLogs(
+      parsed
+        .filter((l) => l && typeof l === 'object' && (Boolean(l.workerName) || Boolean(l.workerId)))
+        .map(normalizeStoredLogKpi),
+      { deletedKeys: getDeletedLogKeysSet(), includeVoided: false }
+    );
 
     memoryClientLogs = validLogs;
     return validLogs;
@@ -1214,40 +1226,9 @@ export function syncClientStoredLogsWithCloud(cloudLogs: any[]): void {
     if (!Array.isArray(cloudLogs) || cloudLogs.length === 0) return;
     const deletedSet = getDeletedLogKeysSet();
     const existing = getClientStoredLogs();
-    const cloudMap = new Map<string, any>();
-    const sigSet = new Set<string>();
-
-    for (const c of cloudLogs) {
-      if (!c || (!c.workerName && !c.workerId) || c.isVoided === 1) continue;
-      const key = String(c.recordUid || c.id);
-      if (deletedSet.has(key) || deletedSet.has(String(c.id))) continue;
-      const sig = buildLogDedupSig(c);
-      if (sig && sigSet.has(sig)) continue;
-      if (sig) sigSet.add(sig);
-      cloudMap.set(key, c);
-    }
-
-    // Preserve ALL valid local logs not yet in cloud (so offline/local phone logs are never lost)
-    for (const loc of existing) {
-      if (!loc || (!loc.workerName && !loc.workerId) || loc.isVoided === 1) continue;
-      const key = String(loc.recordUid || loc.id);
-      if (deletedSet.has(key) || deletedSet.has(String(loc.id))) continue;
-      if (!cloudMap.has(key)) {
-        const sig = buildLogDedupSig(loc);
-        if (sig && sigSet.has(sig)) continue;
-        if (sig) sigSet.add(sig);
-        cloudMap.set(key, loc);
-      }
-    }
-
-    const merged = Array.from(cloudMap.values()).sort((a, b) => {
-      const dA = String(a.workDate || '').slice(0, 10);
-      const dB = String(b.workDate || '').slice(0, 10);
-      if (dA !== dB) return dB.localeCompare(dA);
-      const tA = new Date(a.createdAt || a.workDate).getTime() || 0;
-      const tB = new Date(b.createdAt || b.workDate).getTime() || 0;
-      if (tA !== tB) return tB - tA;
-      return (Number(b.id) || 0) - (Number(a.id) || 0);
+    const merged = deduplicateProductionLogs([...cloudLogs, ...existing], {
+      deletedKeys: deletedSet,
+      includeVoided: false,
     });
     safeWriteLogsToLocalStorage(merged);
   } catch {
@@ -1269,41 +1250,45 @@ export function updateFallbackLog(id: string | number, patch: any): void {
   }
 }
 
-export function deleteFallbackLog(id: string | number): void {
+export function deleteFallbackLog(id: string | number, targetLog?: any): void {
   try {
     const existing = getClientStoredLogs();
     const key = String(id);
     addDeletedLogKey(key);
+    if (targetLog) {
+      if (targetLog.id) addDeletedLogKey(String(targetLog.id));
+      if (targetLog.recordUid) addDeletedLogKey(String(targetLog.recordUid));
+      const sigToken = buildDeletedLogSigToken(targetLog);
+      if (sigToken) addDeletedLogKey(sigToken);
+    }
     for (const e of existing) {
       if (String(e.id) === key || String(e.recordUid) === key) {
         if (e.id) addDeletedLogKey(String(e.id));
         if (e.recordUid) addDeletedLogKey(String(e.recordUid));
+        const sigToken = buildDeletedLogSigToken(e);
+        if (sigToken) addDeletedLogKey(sigToken);
       }
     }
-    const filtered = existing.filter((e) => String(e.id) !== key && String(e.recordUid) !== key && e.isVoided !== 1);
+    const deletedSet = getDeletedLogKeysSet();
+    const filtered = deduplicateProductionLogs(
+      existing.filter((e) => String(e.id) !== key && String(e.recordUid) !== key && e.isVoided !== 1),
+      { deletedKeys: deletedSet, includeVoided: false }
+    );
     safeWriteLogsToLocalStorage(filtered);
   } catch {
     // ignore
   }
 }
 
-export function voidFallbackLog(id: string | number): void {
-  deleteFallbackLog(id);
+export function voidFallbackLog(id: string | number, targetLog?: any): void {
+  deleteFallbackLog(id, targetLog);
 }
 
 export function getAllFallbackLogs(): any[] {
-  const stored = getClientStoredLogs();
-  const seen = new Set<string>();
-  const list: any[] = [];
-  for (const l of stored) {
-    if (l.isVoided === 1) continue;
-    const key = String(l.recordUid || l.id);
-    if (!seen.has(key)) {
-      seen.add(key);
-      list.push(l);
-    }
-  }
-  return list;
+  return deduplicateProductionLogs(getClientStoredLogs(), {
+    deletedKeys: getDeletedLogKeysSet(),
+    includeVoided: false,
+  });
 }
 
 const LOCAL_HANDOVERS_KEY = 'GCCK_LOCAL_HANDOVERS_V2';
@@ -1734,6 +1719,8 @@ export function getFallbackSession(): AuthSessionResponse {
   };
 }
 
+const submittedGasRecordUids = new Set<string>();
+
 export async function submitDirectToGoogleAppsScript(
   payload: ReportSubmitPayload
 ): Promise<ReportSubmitResponse> {
@@ -1763,8 +1750,9 @@ export async function submitDirectToGoogleAppsScript(
   const effectiveOpName = payload.opName || op?.opName || payload.ncId || 'Gia công';
   const effectivePoId = payload.poId || 'PO-THEO-KH';
   const effectiveNcId = payload.ncId || op?.ncId || 'NC001';
-  const rawUserNote = String((payload as any).handoverNote || '').trim();
-  const taggedHandoverNote = `${rawUserNote ? rawUserNote + ' ' : ''}[SP: ${effectiveProd}] [NC: ${effectiveNcId}|${effectiveOpName}] [KH: ${effectiveCust}] [SL: ${Number(payload.okQty || 0)}]`;
+  const rawUserNote = sanitizeLogNoteText((payload as any).handoverNote || '');
+  const effectiveMode = payload.machineMode === 'SECOND' ? 'SECOND' : 'FIRST';
+  const taggedHandoverNote = `${rawUserNote ? rawUserNote + ' ' : ''}[UID: ${recordUid}] [Mode: ${effectiveMode}] [SP: ${effectiveProd}] [NC: ${effectiveNcId}|${effectiveOpName}] [KH: ${effectiveCust}] [SL: ${Number(payload.okQty || 0)}]`;
 
   const fullPayload: Record<string, any> = {
     workDate: payload.workDate || todayStr,
@@ -1834,41 +1822,44 @@ export async function submitDirectToGoogleAppsScript(
   };
 
   let drivePhotoUrl = '';
-  try {
-    const gasResp = await fetch(GAS_WEBHOOK_URL, {
-      method: 'POST',
-      redirect: 'follow',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(gasBody),
-    });
-    if (gasResp.ok) {
-      try {
-        const gasJson = await gasResp.json();
-        if (gasJson && typeof gasJson.photoUrl === 'string' && gasJson.photoUrl.trim()) {
-          drivePhotoUrl = gasJson.photoUrl.trim();
-        }
-      } catch { }
-    }
-  } catch (gasErr) {
+  if (!submittedGasRecordUids.has(recordUid)) {
+    submittedGasRecordUids.add(recordUid);
     try {
-      await fetch(GAS_WEBHOOK_URL, {
-        method: 'POST',
-        mode: 'no-cors',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(gasBody),
-      });
-    } catch {
+      if (payload.photoBase64) {
+        // Photo attached: read JSON response once to obtain Google Drive photoUrl (never double-POST in catch)
+        const gasResp = await fetch(GAS_WEBHOOK_URL, {
+          method: 'POST',
+          redirect: 'follow',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(gasBody),
+        });
+        if (gasResp.ok) {
+          try {
+            const gasJson = await gasResp.json();
+            if (gasJson && typeof gasJson.photoUrl === 'string' && gasJson.photoUrl.trim()) {
+              drivePhotoUrl = gasJson.photoUrl.trim();
+            }
+          } catch { }
+        }
+      } else {
+        // No photo response needed: single no-cors POST avoids 302 redirect CORS false-errors and guarantees 0 duplicate POSTs
+        await fetch(GAS_WEBHOOK_URL, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(gasBody),
+        });
+      }
+    } catch (gasErr) {
       console.warn('Direct GAS sync warning (stored offline):', gasErr);
     }
   }
 
   const hours = String(now.getHours()).padStart(2, '0');
   const minutes = String(now.getMinutes()).padStart(2, '0');
-  const wDate = payload.workDate || todayStr;
-  const [wY, wM, wD] = wDate.slice(0, 10).split('-');
-  const timeStr = (wD && wM)
-    ? `${wD}/${wM} ${hours}:${minutes}`
-    : `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')} ${hours}:${minutes}`;
+  const timeStr =
+    payload.timeStr ||
+    `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')} ${hours}:${minutes}`;
 
   const stdSeconds = Number(op?.stdSeconds || 1800);
   const costPerSec = Number((worker as any).costPerSec || 13.37);
@@ -1957,9 +1948,9 @@ export async function submitDirectToGoogleAppsScript(
     kpiStatus: calcPayroll.kpiStatus,
     // Ưu tiên lưu đường link Google Drive gọn nhẹ (~75 bytes) thay vì chuỗi Base64 nặng
     photoUrl: drivePhotoUrl || payload.photoBase64 || '',
-    handoverNote: (payload as any).handoverNote || '',
+    handoverNote: rawUserNote,
     materialLot: payload.materialLot || '',
-    note: (payload as any).note || payload.handoverNote || '',
+    note: sanitizeLogNoteText((payload as any).note || rawUserNote),
     isVoided: 0,
   };
 
@@ -1994,6 +1985,7 @@ export async function submitDirectToGoogleAppsScript(
   return {
     success: true,
     deduplicated: false,
+    supabaseSynced: cloudSynced,
     message: successMessage,
     warnings,
     log: mockLogDto,
