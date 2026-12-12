@@ -40,7 +40,7 @@ import {
   parseAttendanceCell,
 } from '@shared/attendanceParser';
 import { computeProductCosting } from '@shared/costingEngine';
-import { calculateTurnPayroll, DEFAULT_PAYROLL_CONFIG } from '@shared/payrollEngine';
+import { calculateTurnPayroll, DEFAULT_PAYROLL_CONFIG, getVietnamDateString } from '@shared/payrollEngine';
 import { getLogEffectiveWorkDate } from '@shared/shiftDateHelper';
 import { normalizeVn, removeVietnameseTones, normalizePoKey } from '@shared/vnSearch';
 import { buildConsolidatedQcList } from './qcLogHelper';
@@ -51,7 +51,13 @@ import {
 } from './logDeduplicator';
 import { canonicalizeCustomerName } from '@shared/customerNormalization';
 import seedData from '../../../data/seed_gcck_1233.json';
-import { isSupabaseConnected, pushLogToSupabase, pushDailyPlanToSupabase } from './supabaseClient';
+import {
+  isSupabaseConnected,
+  pushLogToSupabase,
+  pushDailyPlanToSupabase,
+  fetchMonthlyAttendanceFromSupabase,
+  pushMonthlyAttendanceToSupabase,
+} from './supabaseClient';
 import { getBaselineDailyPlan, mergePlanWithBaseline, calculateOpStandardPlanQty, sortDailyPlanRows, isUnmodifiedBaselinePlan } from './baselinePlan';
 
 export { getBaselineDailyPlan, mergePlanWithBaseline, calculateOpStandardPlanQty, sortDailyPlanRows, isUnmodifiedBaselinePlan } from './baselinePlan';
@@ -3832,21 +3838,200 @@ export function getFallbackAndonLive(requestedShift?: string): AndonLivePayload 
   };
 }
 
+const ATT_OFFICIAL_MIGRATION_KEY = 'GCCK_ATT_OFFICIAL_2026_11_12_V1';
+const LOCKED_SEEDED_ATT_DAYS: Record<string, number> = {
+  '2026-10': 31,
+  '2026-11': 31,
+  '2026-12': 12,
+};
+
+function ensureOfficialAttendanceMigrated() {
+  if (typeof window === 'undefined') return;
+  try {
+    if (localStorage.getItem(ATT_OFFICIAL_MIGRATION_KEY) === '1') return;
+    localStorage.removeItem('GCCK_ATTENDANCE_V2_2026-11');
+    localStorage.removeItem('GCCK_ATT_MANUAL_2026-11');
+    localStorage.removeItem('GCCK_ATTENDANCE_V2_2026-12');
+    localStorage.removeItem('GCCK_ATT_MANUAL_2026-12');
+    localStorage.setItem(ATT_OFFICIAL_MIGRATION_KEY, '1');
+  } catch { }
+}
+
+function cloneSeedAttendanceRows(list: any[]): AttendanceRow[] {
+  return list.map((e: any) => {
+    const hist = new Array(12).fill(0).map((_, idx) => Number(e.yearDaysHist?.[idx]) || 0);
+    const days = new Array(31).fill('').map((_, idx) => String(e.days?.[idx] ?? '').trim());
+    return {
+      empId: String(e.empId),
+      name: String(e.name),
+      workType: String(e.workType || 'Công'),
+      defaultShift: String(e.defaultShift || 'Ca 1'),
+      yearDaysHist: hist,
+      days,
+    };
+  });
+}
+
+function loadRawAttendanceForMonth(ym: string): AttendanceRow[] {
+  ensureOfficialAttendanceMigrated();
+  const key = `GCCK_ATTENDANCE_V2_${ym}`;
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = localStorage.getItem(key);
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch { }
+  }
+
+  const byMonth = (seedData as any).attendanceByMonth as Record<string, any[]> | undefined;
+  if (byMonth && Array.isArray(byMonth[ym]) && byMonth[ym].length > 0) {
+    return cloneSeedAttendanceRows(byMonth[ym]);
+  }
+  if (ym === '2026-10' && Array.isArray(seedData.attendanceList) && seedData.attendanceList.length > 0) {
+    return cloneSeedAttendanceRows(seedData.attendanceList);
+  }
+
+  // Khởi tạo tháng mới (VD: 2027-01+) dựa trên danh sách 13 nhân sự chuẩn của bảng công chính thức
+  const [yStr, mStr] = ym.split('-');
+  const year = Number(yStr) || 2026;
+  const month = Number(mStr) || 1;
+  const templateList: any[] =
+    (byMonth && Array.isArray(byMonth['2026-12']) && byMonth['2026-12']) ||
+    (seedData.attendanceList as any[]) ||
+    [];
+
+  if (templateList.length > 0) {
+    const dows = computeMonthDows(year, month);
+    return templateList.map((e: any) => {
+      const hist =
+        year === 2026
+          ? new Array(12).fill(0).map((_, idx) => Number(e.yearDaysHist?.[idx]) || 0)
+          : new Array(12).fill(0);
+      const days = new Array(31).fill('');
+      // Với các tháng lịch sử T1..T9/2026, tái tạo ngày công theo tổng lịch sử đã lưu
+      if (year === 2026 && month >= 1 && month <= 9) {
+        const targetDays = Number(hist[month - 1] || 0);
+        const defCode = getDefShiftCode(String(e.defaultShift || 'Ca 1'));
+        let count = 0;
+        for (let d = 0; d < 31; d++) {
+          if (targetDays > 0 && dows[d] !== '-' && dows[d] !== 'CN' && count < targetDays) {
+            count++;
+            days[d] = defCode;
+          }
+        }
+      }
+      return {
+        empId: String(e.empId),
+        name: String(e.name),
+        workType: String(e.workType || 'Công'),
+        defaultShift: String(e.defaultShift || 'Ca 1'),
+        yearDaysHist: hist,
+        days,
+      };
+    });
+  }
+
+  return FALLBACK_WORKERS.filter((w) => w.isActive !== 0).map((w) => ({
+    empId: w.id,
+    name: w.name,
+    workType: 'Công',
+    defaultShift: String(w.salaryMode || '').includes('Hành chính') ? 'Hành chính' : 'Ca 1',
+    yearDaysHist: new Array(12).fill(0),
+    days: new Array(31).fill(''),
+  }));
+}
+
+function getSheetMaxFilledDay(rows: AttendanceRow[], daysInMonth: number): number {
+  let maxDay = 0;
+  for (const r of rows) {
+    for (let d = daysInMonth - 1; d >= 0; d--) {
+      if (String(r.days?.[d] ?? '').trim() !== '') {
+        if (d + 1 > maxDay) maxDay = d + 1;
+        break;
+      }
+    }
+  }
+  return maxDay;
+}
+
+export async function mergeCloudAttendanceIntoLocal(ym: string): Promise<boolean> {
+  ensureOfficialAttendanceMigrated();
+  const cloudRows = await fetchMonthlyAttendanceFromSupabase(ym);
+  if (!cloudRows || cloudRows.length === 0) return false;
+
+  const key = `GCCK_ATTENDANCE_V2_${ym}`;
+  const manualKey = `GCCK_ATT_MANUAL_${ym}`;
+  const localRows = loadRawAttendanceForMonth(ym);
+  let manualSet = new Set<string>();
+  if (typeof window !== 'undefined') {
+    try {
+      const storedManual = localStorage.getItem(manualKey);
+      if (storedManual) manualSet = new Set(JSON.parse(storedManual));
+    } catch { }
+  }
+
+  const cloudByEmpId = new Map<string, AttendanceRow>();
+  for (const c of cloudRows) {
+    if (c.empId) cloudByEmpId.set(c.empId, c);
+  }
+
+  let changed = false;
+  const merged = localRows.map((loc) => {
+    const c = cloudByEmpId.get(loc.empId);
+    if (!c) return loc;
+    const nextDays = new Array(31).fill('').map((_, idx) => {
+      const locVal = String(loc.days?.[idx] ?? '').trim();
+      const cloudVal = String(c.days?.[idx] ?? '').trim();
+      if (manualSet.has(`${loc.empId}_${idx}`)) return locVal;
+      if (locVal !== cloudVal) changed = true;
+      return cloudVal;
+    });
+    const nextShift = c.defaultShift || loc.defaultShift;
+    if (nextShift !== loc.defaultShift) changed = true;
+    return {
+      ...loc,
+      name: c.name || loc.name,
+      workType: c.workType || loc.workType,
+      defaultShift: nextShift,
+      yearDaysHist:
+        Array.isArray(c.yearDaysHist) && c.yearDaysHist.some((v) => v > 0)
+          ? c.yearDaysHist
+          : loc.yearDaysHist,
+      days: nextDays,
+    };
+  });
+
+  for (const c of cloudRows) {
+    if (c.empId && !merged.some((m) => m.empId === c.empId)) {
+      merged.push(c);
+      changed = true;
+    }
+  }
+
+  if (changed && typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(key, JSON.stringify(merged));
+    } catch { }
+  }
+  return changed;
+}
+
 export function getFallbackAttendance(ym: string) {
+  ensureOfficialAttendanceMigrated();
   const [yStr, mStr] = ym.split('-');
   const year = Number(yStr) || 2026;
   const month = Number(mStr) || 10;
   const key = `GCCK_ATTENDANCE_V2_${ym}`;
   const manualKey = `GCCK_ATT_MANUAL_${ym}`;
 
-  let rawList: AttendanceRow[] = [];
+  const rawList: AttendanceRow[] = loadRawAttendanceForMonth(ym);
   let manualSet = new Set<string>();
   if (typeof window !== 'undefined') {
     try {
-      const stored = localStorage.getItem(key);
-      if (stored) {
-        rawList = JSON.parse(stored);
-      }
       const storedManual = localStorage.getItem(manualKey);
       if (storedManual) {
         manualSet = new Set(JSON.parse(storedManual));
@@ -3854,139 +4039,124 @@ export function getFallbackAttendance(ym: string) {
     } catch { }
   }
 
-  if (!rawList || rawList.length === 0) {
-    if (ym === '2026-10') {
-      rawList = (seedData.attendanceList || []).map((e: any) => ({
-        empId: String(e.empId),
-        name: String(e.name),
-        workType: String(e.workType || 'Công'),
-        defaultShift: String(e.defaultShift || 'Ca 1'),
-        yearDaysHist: Array.isArray(e.yearDaysHist) ? [...e.yearDaysHist] : new Array(12).fill(0),
-        days: Array.isArray(e.days) ? [...e.days] : new Array(31).fill(''),
-      }));
-    } else {
-      const seedAttList = (seedData.attendanceList || []) as any[];
-      rawList = FALLBACK_WORKERS.filter((w) => w.isActive !== 0 && w.id !== 'NV00053').map((w) => {
-        const seedEmp = seedAttList.find(
-          (e) =>
-            String(e.empId).toLowerCase() === w.id.toLowerCase() ||
-            removeVietnameseTones(String(e.name || '')).toLowerCase().trim() ===
-              removeVietnameseTones(w.name).toLowerCase().trim()
-        );
-        const defShift =
-          seedEmp?.defaultShift ||
-          (String(w.salaryMode || '').includes('Hành chính') ? 'Hành chính' : 'Ca 1');
-        return {
-          empId: w.id,
-          name: w.name,
-          workType: String(seedEmp?.workType || 'Công'),
-          defaultShift: String(defShift),
-          yearDaysHist: Array.isArray(seedEmp?.yearDaysHist)
-            ? [...seedEmp.yearDaysHist]
-            : new Array(12).fill(0),
-          days: new Array(31).fill(''),
-        };
-      });
-    }
-  }
+  const daysInM = getDaysInMonth(year, month);
+  const lockedDayLimit = LOCKED_SEEDED_ATT_DAYS[ym] ?? 0;
+  const vnToday = getVietnamDateString();
 
-  // Tự động đồng bộ chấm công từ Nhật ký sản xuất & Kế hoạch ngày cho các tháng mới (VD: 2026-11)
-  // đối với những ô chưa được người dùng chỉnh sửa thủ công
-  if (ym !== '2026-10') {
-    const daysInM = getDaysInMonth(year, month);
+  // Tự động đồng bộ chấm công từ Nhật ký sản xuất thực tế cho những ngày sau mốc khóa bảng công chính thức
+  // (VD: từ ngày 13/12/2026 trở đi), KHÔNG tự điền đè vào các ô trống chủ đích của bảng công đã chốt
+  if (lockedDayLimit < daysInM && `${ym}-01` <= vnToday) {
     const monthLogs = getAllFallbackLogs().filter(
       (l) => !l.isVoided && getLogEffectiveWorkDate(l).startsWith(`${ym}-`)
     );
-    const dailyPlanCache = new Map<string, DailyPlanRow[]>();
-    for (let d = 1; d <= daysInM; d++) {
-      const dStr = `${ym}-${String(d).padStart(2, '0')}`;
-      let planRows: DailyPlanRow[] = [];
-      if (typeof window !== 'undefined') {
-        try {
-          const rawPlan = localStorage.getItem(`GCCK_DAILY_PLAN_${dStr}`);
-          if (rawPlan) {
-            const parsed = JSON.parse(rawPlan);
-            if (Array.isArray(parsed) && parsed.length > 0) planRows = parsed;
-          }
-        } catch { }
-      }
-      if (planRows.length === 0 && (seedData as any).dailyPlans?.[dStr]) {
-        planRows = (seedData as any).dailyPlans[dStr];
-      }
-      dailyPlanCache.set(dStr, planRows);
-    }
 
     let didUpdate = false;
-    for (const emp of rawList) {
-      if (!Array.isArray(emp.days)) emp.days = new Array(31).fill('');
-      while (emp.days.length < 31) emp.days.push('');
-      const normEmpName = removeVietnameseTones(emp.name).toLowerCase().trim();
+    if (monthLogs.length > 0) {
+      for (const emp of rawList) {
+        if (!Array.isArray(emp.days)) emp.days = new Array(31).fill('');
+        while (emp.days.length < 31) emp.days.push('');
+        const normEmpName = removeVietnameseTones(emp.name).toLowerCase().trim();
 
-      for (let d = 1; d <= daysInM; d++) {
-        const dayIdx = d - 1;
-        if (manualSet.has(`${emp.empId}_${dayIdx}`)) continue;
-        if (String(emp.days[dayIdx] || '').trim() !== '') continue;
+        for (let d = lockedDayLimit + 1; d <= daysInM; d++) {
+          const dayIdx = d - 1;
+          const dStr = `${ym}-${String(d).padStart(2, '0')}`;
+          if (dStr > vnToday) break;
+          if (manualSet.has(`${emp.empId}_${dayIdx}`)) continue;
+          if (String(emp.days[dayIdx] || '').trim() !== '') continue;
 
-        const dStr = `${ym}-${String(d).padStart(2, '0')}`;
-        const dt = new Date(Date.UTC(year, month - 1, d, 12, 0, 0));
-        const isSun = dt.getUTCDay() === 0;
+          const dt = new Date(Date.UTC(year, month - 1, d, 12, 0, 0));
+          const isSun = dt.getUTCDay() === 0;
 
-        const dayLogs = monthLogs.filter((l) => {
-          if (getLogEffectiveWorkDate(l) !== dStr) return false;
-          if (l.workerId && l.workerId.toLowerCase() === emp.empId.toLowerCase()) return true;
-          const lName = removeVietnameseTones(String(l.workerName || '')).toLowerCase().trim();
-          return Boolean(lName && (lName === normEmpName || lName.includes(normEmpName) || normEmpName.includes(lName)));
-        });
-
-        if (dayLogs.length > 0) {
-          let shiftCode = getDefShiftCode(emp.defaultShift);
-          if (dayLogs.some((l) => String(l.shiftType || '').includes('Ca 3'))) shiftCode = 'C3';
-          else if (dayLogs.some((l) => String(l.shiftType || '').includes('Ca 2'))) shiftCode = 'C2';
-          else if (dayLogs.some((l) => String(l.shiftType || '').includes('Ca 1'))) shiftCode = 'C1';
-
-          const maxOtMin = dayLogs.reduce((m, l) => Math.max(m, Number(l.overtimeMinutes) || 0), 0);
-          const otH = maxOtMin >= 30 ? Math.round((maxOtMin / 60) * 10) / 10 : 0;
-
-          if (isSun) {
-            emp.days[dayIdx] = String(8 + otH);
-          } else {
-            emp.days[dayIdx] = otH > 0 ? `${shiftCode}+${otH}` : shiftCode;
-          }
-          didUpdate = true;
-        } else if (!isSun) {
-          const planRows = dailyPlanCache.get(dStr) || [];
-          const wPlan = planRows.filter((r) => {
-            const rName = removeVietnameseTones(String(r.workerName || '')).toLowerCase().trim();
-            return Boolean(rName && (rName === normEmpName || rName.includes(normEmpName) || normEmpName.includes(rName)));
+          const dayLogs = monthLogs.filter((l) => {
+            if (getLogEffectiveWorkDate(l) !== dStr) return false;
+            if (l.workerId && l.workerId.toLowerCase() === emp.empId.toLowerCase()) return true;
+            const lName = removeVietnameseTones(String(l.workerName || '')).toLowerCase().trim();
+            return Boolean(
+              lName &&
+                (lName === normEmpName || lName.includes(normEmpName) || normEmpName.includes(lName))
+            );
           });
-          if (wPlan.length > 0) {
+
+          if (dayLogs.length > 0) {
             let shiftCode = getDefShiftCode(emp.defaultShift);
-            if (wPlan.some((r) => String(r.shiftType || '').includes('Ca 3'))) shiftCode = 'C3';
-            else if (wPlan.some((r) => String(r.shiftType || '').includes('Ca 2'))) shiftCode = 'C2';
-            else if (wPlan.some((r) => String(r.shiftType || '').includes('Ca 1'))) shiftCode = 'C1';
-            const planOt = wPlan.reduce((m, r) => Math.max(m, Number(r.overtimeHours) || 0), 0);
-            emp.days[dayIdx] = planOt > 0 ? `${shiftCode}+${planOt}` : shiftCode;
+            if (dayLogs.some((l) => String(l.shiftType || '').includes('Ca 3'))) shiftCode = 'C3';
+            else if (dayLogs.some((l) => String(l.shiftType || '').includes('Ca 2'))) shiftCode = 'C2';
+            else if (dayLogs.some((l) => String(l.shiftType || '').includes('Ca 1'))) shiftCode = 'C1';
+
+            const maxOtMin = dayLogs.reduce((m, l) => Math.max(m, Number(l.overtimeMinutes) || 0), 0);
+            const otH = maxOtMin >= 30 ? Math.round((maxOtMin / 60) * 10) / 10 : 0;
+
+            if (isSun) {
+              emp.days[dayIdx] = otH > 0 ? `${shiftCode}+${otH}` : shiftCode;
+            } else {
+              emp.days[dayIdx] = otH > 0 ? `${shiftCode}+${otH}` : shiftCode;
+            }
             didUpdate = true;
           }
         }
       }
     }
 
-    if (didUpdate && typeof window !== 'undefined') {
+    if (typeof window !== 'undefined') {
       try {
-        localStorage.setItem(key, JSON.stringify(rawList));
+        if (didUpdate || !localStorage.getItem(key)) {
+          localStorage.setItem(key, JSON.stringify(rawList));
+        }
       } catch { }
     }
   } else if (typeof window !== 'undefined') {
     try {
-      localStorage.setItem(key, JSON.stringify(rawList));
+      if (!localStorage.getItem(key)) {
+        localStorage.setItem(key, JSON.stringify(rawList));
+      }
     } catch { }
   }
 
+  // Đồng bộ chéo lũy kế 12 tháng giữa các tháng đã có bảng công thực tế trong cùng năm (VD: T10, T11, T12/2026)
+  const siblingMonthsToSync = [10, 11, 12];
+  const siblingRegDaysByEmp = new Map<string, Map<number, number>>();
+  for (const sibM of siblingMonthsToSync) {
+    if (sibM === month) continue;
+    const sibYm = `${year}-${String(sibM).padStart(2, '0')}`;
+    const sibRows = loadRawAttendanceForMonth(sibYm);
+    const sibDaysInM = getDaysInMonth(year, sibM);
+    const sibMaxDay = getSheetMaxFilledDay(sibRows, sibDaysInM);
+    if (sibMaxDay === 0) continue;
+    const sibRefDate = `${sibYm}-${String(sibMaxDay).padStart(2, '0')}`;
+    for (const sr of sibRows) {
+      const sibStat = computeEmployeeMonthlyStats(sr, year, sibM, DEFAULT_MEAL_CONFIG, sibRefDate);
+      let mMap = siblingRegDaysByEmp.get(sr.empId);
+      if (!mMap) {
+        mMap = new Map<number, number>();
+        siblingRegDaysByEmp.set(sr.empId, mMap);
+      }
+      mMap.set(sibM - 1, Number(sibStat.regDays.toFixed(1)));
+    }
+  }
+
+  const sheetMaxDay = getSheetMaxFilledDay(rawList, daysInM);
+  const sheetRefDate =
+    sheetMaxDay > 0 ? `${ym}-${String(sheetMaxDay).padStart(2, '0')}` : undefined;
+
   const dows = computeMonthDows(year, month);
-  const employees: EmployeeAttSummary[] = rawList.map((emp) =>
-    computeEmployeeMonthlyStats(emp, year, month, DEFAULT_MEAL_CONFIG)
-  );
+  const employees: EmployeeAttSummary[] = rawList.map((emp) => {
+    const dynamicHist = new Array(12)
+      .fill(0)
+      .map((_, idx) => Number(emp.yearDaysHist?.[idx]) || 0);
+    const sibMap = siblingRegDaysByEmp.get(emp.empId);
+    if (sibMap) {
+      for (const [mIdx, val] of sibMap.entries()) {
+        dynamicHist[mIdx] = val;
+      }
+    }
+    return computeEmployeeMonthlyStats(
+      { ...emp, yearDaysHist: dynamicHist },
+      year,
+      month,
+      DEFAULT_MEAL_CONFIG,
+      sheetRefDate
+    );
+  });
 
   return {
     yearMonth: ym,
@@ -4062,7 +4232,19 @@ export function saveFallbackAttendanceCell(
     localStorage.setItem(manualKey, JSON.stringify(manualList));
   } catch { }
 
-  const summary = computeEmployeeMonthlyStats(updatedRow, year, month, DEFAULT_MEAL_CONFIG);
+  void pushMonthlyAttendanceToSupabase(ym, [updatedRow]);
+
+  const daysInM = getDaysInMonth(year, month);
+  const sheetMaxDay = getSheetMaxFilledDay(rawList, daysInM);
+  const sheetRefDate =
+    sheetMaxDay > 0 ? `${ym}-${String(sheetMaxDay).padStart(2, '0')}` : undefined;
+  const summary = computeEmployeeMonthlyStats(
+    updatedRow,
+    year,
+    month,
+    DEFAULT_MEAL_CONFIG,
+    sheetRefDate
+  );
   return { success: true, employee: summary };
 }
 
@@ -4140,8 +4322,16 @@ export function batchFallbackAttendance(ym: string, payload: any) {
     localStorage.setItem(key, JSON.stringify(rawList));
   } catch { }
 
+  if (changedCells > 0) {
+    void pushMonthlyAttendanceToSupabase(ym, rawList);
+  }
+
+  const daysInM = getDaysInMonth(year, month);
+  const sheetMaxDay = getSheetMaxFilledDay(rawList, daysInM);
+  const sheetRefDate =
+    sheetMaxDay > 0 ? `${ym}-${String(sheetMaxDay).padStart(2, '0')}` : undefined;
   const refreshed = rawList.map((e) =>
-    computeEmployeeMonthlyStats(e, year, month, DEFAULT_MEAL_CONFIG)
+    computeEmployeeMonthlyStats(e, year, month, DEFAULT_MEAL_CONFIG, sheetRefDate)
   );
 
   return { success: true, changedCells, employees: refreshed };

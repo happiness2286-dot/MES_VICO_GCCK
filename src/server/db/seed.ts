@@ -22,14 +22,68 @@ export function derivePoStatus(
   return '⏳ Đang chờ SX';
 }
 
+function upsertSeededAttendanceSheets(db: DatabaseSync, rawJson: Record<string, any>) {
+  const upsertAtt = db.prepare(`
+    INSERT INTO attendance_monthly (
+      year_month, emp_id, emp_name, work_type, default_shift, year_days_hist_json, days_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(year_month, emp_id) DO UPDATE SET
+      emp_name = excluded.emp_name,
+      work_type = excluded.work_type,
+      default_shift = excluded.default_shift,
+      year_days_hist_json = excluded.year_days_hist_json,
+      days_json = excluded.days_json,
+      updated_at = datetime('now')
+  `);
+
+  const byMonth: Record<string, any[]> =
+    rawJson.attendanceByMonth && typeof rawJson.attendanceByMonth === 'object'
+      ? rawJson.attendanceByMonth
+      : { '2026-10': rawJson.attendanceList || [] };
+
+  for (const [ym, list] of Object.entries(byMonth)) {
+    if (!Array.isArray(list)) continue;
+    for (const a of list) {
+      const days: string[] = [];
+      for (let d = 0; d < 31; d++) {
+        days.push(normalizeVn(a.days?.[d] || ''));
+      }
+      const hist = Array.isArray(a.yearDaysHist)
+        ? new Array(12).fill(0).map((_, idx) => Number(a.yearDaysHist[idx]) || 0)
+        : new Array(12).fill(0);
+      upsertAtt.run(
+        ym,
+        normalizeVn(a.empId),
+        normalizeVn(a.name),
+        normalizeVn(a.workType || 'Công'),
+        normalizeVn(a.defaultShift || 'Ca 1'),
+        JSON.stringify(hist),
+        JSON.stringify(days)
+      );
+    }
+  }
+}
+
 export function seedIfEmpty(db: DatabaseSync, customSeedJsonPath?: string): boolean {
+  const seedPath =
+    customSeedJsonPath ?? path.resolve(process.cwd(), 'data', 'seed_gcck_1233.json');
   const countRow = db.prepare('SELECT COUNT(*) as cnt FROM workers').get() as { cnt: number };
   if (Number(countRow.cnt) > 0) {
+    try {
+      const migRow = db
+        .prepare("SELECT value FROM system_config WHERE key = 'OFFICIAL_ATT_2026_11_12_V1'")
+        .get() as { value?: string } | undefined;
+      if (migRow?.value !== '1' && fs.existsSync(seedPath)) {
+        const rawJson = JSON.parse(fs.readFileSync(seedPath, 'utf8'));
+        withTransaction(db, () => {
+          upsertSeededAttendanceSheets(db, rawJson);
+          db.prepare("INSERT OR REPLACE INTO system_config (key, value) VALUES ('OFFICIAL_ATT_2026_11_12_V1', '1')").run();
+        });
+      }
+    } catch { }
     return false;
   }
 
-  const seedPath =
-    customSeedJsonPath ?? path.resolve(process.cwd(), 'data', 'seed_gcck_1233.json');
   const rawJson = JSON.parse(fs.readFileSync(seedPath, 'utf8'));
   const todayVn = getVietnamDateString();
 
@@ -405,28 +459,9 @@ export function seedIfEmpty(db: DatabaseSync, customSeedJsonPath?: string): bool
       seededPoList.push({ poId, spId, productName: canonicalProdName, qtyPo, remainQty });
     }
 
-    // 7. 16 Attendance Monthly sheets (2026-10)
-    const insAtt = db.prepare(`
-      INSERT INTO attendance_monthly (
-        year_month, emp_id, emp_name, work_type, default_shift, year_days_hist_json, days_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const a of rawJson.attendanceList || []) {
-      const days: string[] = [];
-      for (let d = 0; d < 31; d++) {
-        days.push(normalizeVn(a.days?.[d] || ''));
-      }
-      const hist = Array.isArray(a.yearDaysHist) ? a.yearDaysHist.map((n: any) => Number(n) || 0) : new Array(9).fill(0);
-      insAtt.run(
-        '2026-10',
-        normalizeVn(a.empId),
-        normalizeVn(a.name),
-        normalizeVn(a.workType || 'Công'),
-        normalizeVn(a.defaultShift || 'Ca 1'),
-        JSON.stringify(hist),
-        JSON.stringify(days)
-      );
-    }
+    // 7. Official Attendance Monthly sheets (2026-10, 2026-11, 2026-12)
+    upsertSeededAttendanceSheets(db, rawJson);
+    upsertCfg.run('OFFICIAL_ATT_2026_11_12_V1', '1');
 
     // 8. Seed original recentLogs with normalized step_order & is_final_op (fixes SP095!)
     const insLog = db.prepare(`

@@ -1,5 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import type { ProductionLogDto, DailyPlanRow } from '@shared/types';
+import type { ProductionLogDto, DailyPlanRow, AttendanceRow } from '@shared/types';
 import { calculateTurnPayroll, DEFAULT_PAYROLL_CONFIG } from '@shared/payrollEngine';
 import { mergePlanWithBaseline, isUnmodifiedBaselinePlan } from './baselinePlan';
 import {
@@ -1077,6 +1077,114 @@ export function subscribeSupabaseDailyPlanChanges(onChange: () => void): (() => 
     };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Fetch monthly attendance sheet rows from Supabase `attendance_monthly`.
+ */
+export async function fetchMonthlyAttendanceFromSupabase(
+  yearMonth: string
+): Promise<AttendanceRow[] | null> {
+  if (!yearMonth) return null;
+  const sb = getSupabase();
+  if (!sb || supabaseQuotaRestricted) return null;
+
+  try {
+    const { data, error } = await sb
+      .from('attendance_monthly')
+      .select('year_month, emp_id, emp_name, work_type, default_shift, year_days_hist_json, days_json')
+      .eq('year_month', yearMonth);
+
+    if (error) {
+      if (
+        String(error.message || '').includes('exceed_egress_quota') ||
+        String(error.message || '').includes('restricted')
+      ) {
+        supabaseQuotaRestricted = true;
+      }
+      return null;
+    }
+    if (!data || data.length === 0) return null;
+
+    return data.map((row: Record<string, any>) => {
+      let hist: number[] = new Array(12).fill(0);
+      let days: string[] = new Array(31).fill('');
+      try {
+        const parsedHist =
+          typeof row.year_days_hist_json === 'string'
+            ? JSON.parse(row.year_days_hist_json)
+            : row.year_days_hist_json;
+        if (Array.isArray(parsedHist)) {
+          hist = new Array(12).fill(0).map((_, idx) => Number(parsedHist[idx]) || 0);
+        }
+      } catch { }
+      try {
+        const parsedDays =
+          typeof row.days_json === 'string' ? JSON.parse(row.days_json) : row.days_json;
+        if (Array.isArray(parsedDays)) {
+          days = new Array(31).fill('').map((_, idx) => String(parsedDays[idx] ?? '').trim());
+        }
+      } catch { }
+
+      return {
+        empId: String(row.emp_id || ''),
+        name: String(row.emp_name || ''),
+        workType: String(row.work_type || 'Công'),
+        defaultShift: String(row.default_shift || 'Ca 1'),
+        yearDaysHist: hist,
+        days,
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Upsert monthly attendance rows to Supabase `attendance_monthly`.
+ */
+export async function pushMonthlyAttendanceToSupabase(
+  yearMonth: string,
+  rows: AttendanceRow[]
+): Promise<boolean> {
+  if (!yearMonth || !Array.isArray(rows) || rows.length === 0) return false;
+  const sb = getSupabase();
+  if (!sb || supabaseQuotaRestricted) return false;
+
+  try {
+    const nowIso = new Date().toISOString();
+    const payload = rows.map((r) => {
+      const days = new Array(31).fill('').map((_, idx) => String(r.days?.[idx] ?? '').trim());
+      const hist = new Array(12).fill(0).map((_, idx) => Number(r.yearDaysHist?.[idx]) || 0);
+      return {
+        year_month: yearMonth,
+        emp_id: r.empId,
+        emp_name: r.name,
+        work_type: r.workType || 'Công',
+        default_shift: r.defaultShift || 'Ca 1',
+        year_days_hist_json: JSON.stringify(hist),
+        days_json: JSON.stringify(days),
+        updated_at: nowIso,
+      };
+    });
+
+    const { error } = await sb
+      .from('attendance_monthly')
+      .upsert(payload, { onConflict: 'year_month,emp_id' });
+
+    if (error) {
+      if (
+        String(error.message || '').includes('exceed_egress_quota') ||
+        String(error.message || '').includes('restricted')
+      ) {
+        supabaseQuotaRestricted = true;
+      }
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 

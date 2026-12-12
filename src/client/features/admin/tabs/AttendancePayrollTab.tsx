@@ -30,6 +30,7 @@ import {
 } from '@shared/attendanceParser';
 import { matchesSearch } from '@shared/vnSearch';
 import { apiClient } from '@client/lib/apiClient';
+import { mergeCloudAttendanceIntoLocal } from '@client/lib/clientFallbackStore';
 import {
   downloadAttendanceExcel,
   downloadPayroll3PExcel,
@@ -251,18 +252,30 @@ export function AttendancePayrollTab({ deepLink }: AdminTabCommonProps) {
       if (!canAccessAttendance) return;
       setLoadingAtt(true);
       try {
+        const applyRes = (res: AttendanceApiResponse) => {
+          setDows(res.dows || computeMonthDows(res.year, res.month));
+          setMealConfig(res.mealConfig || DEFAULT_MEAL_CONFIG);
+          setEmployees(res.employees || []);
+          const nextHist: Record<string, number[]> = {};
+          for (const e of res.employees || []) {
+            nextHist[e.empId] = e.yearly?.months ? [...e.yearly.months] : [];
+          }
+          setHistMap(nextHist);
+          setSelectedEmpIds((prev) =>
+            prev.length > 0 ? prev : (res.employees || []).map((e) => e.empId)
+          );
+        };
+
         const res = await apiClient.get<AttendanceApiResponse>(`/attendance/${ym}`);
-        setDows(res.dows || computeMonthDows(res.year, res.month));
-        setMealConfig(res.mealConfig || DEFAULT_MEAL_CONFIG);
-        setEmployees(res.employees || []);
-        const nextHist: Record<string, number[]> = {};
-        for (const e of res.employees || []) {
-          nextHist[e.empId] = e.yearly?.months ? [...e.yearly.months] : [];
-        }
-        setHistMap(nextHist);
-        setSelectedEmpIds((prev) =>
-          prev.length > 0 ? prev : (res.employees || []).map((e) => e.empId)
-        );
+        applyRes(res);
+
+        // Đồng bộ nền từ Supabase Cloud (không chặn hiển thị 0ms)
+        void mergeCloudAttendanceIntoLocal(ym).then(async (didMerge) => {
+          if (didMerge) {
+            const refreshed = await apiClient.get<AttendanceApiResponse>(`/attendance/${ym}`);
+            applyRes(refreshed);
+          }
+        });
       } catch (err: any) {
         toast.error(err?.message || 'Không thể tải dữ liệu chấm công tháng.');
       } finally {
